@@ -173,8 +173,9 @@ where practical. Every escalation states exactly what answer, result, or
 artifact hands control back, in a form that is easy to check.
 
 Prefer verified repository facts to guesses or aspirational guidance. Add
-agent-facing instructions only when they are durable, non-obvious, and useful,
-and remove guidance that ordinary file discovery makes redundant.
+agent-facing instructions only when they are durable, non-obvious, and useful
+before scouting a task, and remove guidance that ordinary file discovery makes
+redundant.
 <!-- agent-autonomy-policy:end -->
 
 ## Agent-autonomy exceptions

@@ -58,15 +58,25 @@ class CheckCopyTests(unittest.TestCase):
         self.assertIn("+Agents merge reviewed commits.\n", out)
 
     def test_whitespace_and_line_ending_changes_count_as_differences(self):
-        for name, body in (
-            ("trailing space", BODY.replace("commits.\n", "commits. \n")),
-            ("carriage return", BODY.replace("commits.\n", "commits.\r\n")),
-            ("extra blank line", BODY + "\n"),
+        begin = "<!-- agent-autonomy-policy:begin version=1 -->\n"
+        end = "<!-- agent-autonomy-policy:end -->\n"
+        for name, text in (
+            ("trailing space", document(body=BODY.replace("commits.\n", "commits. \n"))),
+            ("carriage return", document(body=BODY.replace("commits.\n", "commits.\r\n"))),
+            ("extra blank line", document(body=BODY + "\n")),
+            ("begin marker line ending", document().replace(begin, begin[:-1] + "\r\n")),
+            ("end marker line ending", document().replace(end, end[:-1] + "\r\n")),
         ):
             with self.subTest(name):
-                copy = self.write("AGENTS.md", document(body=body))
+                copy = self.write("AGENTS.md", text)
                 status, _, _ = self.run_check(self.canonical, copy)
                 self.assertEqual(status, checker.DIFFERS)
+
+    def test_copy_with_the_same_line_endings_as_the_canonical_matches(self):
+        canonical = self.write("canonical.md", document().replace("\n", "\r\n"))
+        copy = self.write("AGENTS.md", document().replace("\n", "\r\n"))
+        status, _, _ = self.run_check(canonical, copy)
+        self.assertEqual(status, checker.MATCHES)
 
     def test_other_version_is_reported_even_with_the_same_text(self):
         copy = self.write("AGENTS.md", document(version=2))

@@ -2,9 +2,9 @@
 """Check a repository's copy of the agent-autonomy policy against the canonical text.
 
 The policy block runs from its begin marker, which carries the version, through
-its end marker. A copy matches when its version and every byte between the
-markers equal the canonical text's, and its exceptions section follows the end
-marker.
+its end marker. A copy matches when every byte of its block, from the begin
+marker through the end marker's line ending, equals the canonical text's, and
+its exceptions section follows the end marker.
 
 Exit status: 0 when the copy matches, 1 when it differs, and 2 when a file
 cannot be read or lacks a well-formed block or exceptions section.
@@ -37,7 +37,7 @@ class FormatError(ValueError):
 @dataclass(frozen=True)
 class PolicyBlock:
     version: int
-    body: list[str]
+    lines: list[str]
     begin_line: int
     end_index: int
 
@@ -65,7 +65,7 @@ def find_block(lines: list[str], name: str) -> PolicyBlock:
         raise FormatError(f"{name}:{end + 1}: end marker comes before begin marker")
     return PolicyBlock(
         version=int(marker["version"]),
-        body=lines[begin + 1 : end],
+        lines=lines[begin : end + 1],
         begin_line=begin + 1,
         end_index=end,
     )
@@ -100,7 +100,7 @@ def check(canonical_path: Path, copy_path: Path, out=None) -> int:
     copy = find_block(copy_lines, str(copy_path))
     require_exceptions_section(copy_lines, copy, str(copy_path))
 
-    if canonical.version == copy.version and canonical.body == copy.body:
+    if canonical.lines == copy.lines:
         print(
             f"{copy_path}: matches agent-autonomy policy version {copy.version}",
             file=out,
@@ -120,8 +120,8 @@ def check(canonical_path: Path, copy_path: Path, out=None) -> int:
     )
     out.writelines(
         difflib.unified_diff(
-            canonical.body,
-            copy.body,
+            canonical.lines,
+            copy.lines,
             fromfile=f"{canonical_path} version {canonical.version}",
             tofile=f"{copy_path} version {copy.version}",
         )

@@ -93,9 +93,10 @@ The operations:
   repository's instructions require and a clean Tricritical review of the final
   commit itself, not the working tree: `review` for a trivial or mechanical
   change, `loop` for a substantive one. A change only to documentation other
-  than agent instructions needs no review. Push to the default or another
-  long-lived branch, or rewrite a pushed branch with an exact
-  `--force-with-lease`, only where an exception allows it.
+  than agent instructions needs no review. Rewrite only the task's own unmerged
+  topic branch, and only with an exact `--force-with-lease`; never rewrite a
+  long-lived branch or another person's branch. Push to the default or another
+  long-lived branch only where an exception allows it.
 - **Pull request creation, title, body, and ready state.** Publish with
   `publishing-reviewable-prs`, which takes its text from
   `writing-reviewable-pr-descriptions`. No pull request opens, not even as a
@@ -109,13 +110,15 @@ The operations:
   command only as the review-request and thread-resolution lines allow.
 - **Review requests.** Ask a review app to review the current head when a gate
   needs that review, following the CodeRabbit section of `getting-prs-merged`.
-  Request a person's review only when an exception names that person or the
-  operator asks.
-- **Thread resolution.** Resolve a review app's thread only when the operator,
-  in their own words, accepted the deferral of its finding, and resolve only
-  that thread: inside a CodeRabbit thread with `@coderabbitai resolve`
-  (preferred), or with GitHub's resolve. Never resolve threads in bulk or with
-  a top-level command, and never to clear a gate whose finding stands.
+  Request a person's review only when the operator asks or an exception allows
+  it.
+- **Thread resolution.** Resolve a review app's thread once its finding is
+  fixed at the reviewed head, or once the operator, in their own words,
+  accepted the finding's deferral. Resolve one thread at a time: inside a
+  CodeRabbit thread with `@coderabbitai resolve` (preferred), or with GitHub's
+  resolve. Leave a thread a person opened to that person. Never resolve threads
+  in bulk or with a top-level command, and never to clear a gate whose finding
+  stands.
 - **Replies.** Reply to review feedback with
   `interacting-with-pr-review-feedback`, once `addressing-pr-review-feedback`
   has adjudicated the finding. A reply that declines or defers a finding waits
@@ -136,13 +139,14 @@ The operations:
   the gates pass on the new head. Where the repository does not allow
   auto-merge, merge directly instead.
 - **Merge.** This policy is the operator's standing request for the merge of
-  each pull request within the task. Merge with `getting-prs-merged` when the
-  branch's required checks and rules pass, a review of the head is clean, no
-  valid finding is unresolved, the published text matches the head, and no
-  hold or exception stands in the way. Squash a pull request of work written
-  for this repository. Merge a hop, which brings another long-lived branch's
-  history, with a merge commit. Rebase-merge only where an exception requires
-  it or the operator asks for it.
+  each pull request within the task and each pull request Dependabot opened; a
+  pull request from an outside contributor still needs the operator. Merge with
+  `getting-prs-merged` when the branch's required checks and rules pass, a
+  review of the head is clean, no valid finding is unresolved, the published
+  text matches the head, and no hold or exception stands in the way. Squash a
+  pull request of work written for this repository. Merge a hop, which brings
+  another long-lived branch's history, with a merge commit. Rebase-merge only
+  where an exception requires it or the operator asks for it.
 - **Branch deletion.** Once a merge is verified, delete the pull request's head
   branch. GitHub does so when the repository deletes head branches on merge;
   otherwise use the remote-ref deletion of

@@ -20,6 +20,9 @@ does not distribute or validate those members.
   their own documentation and operating boundaries.
 - [`tooling/codex-usage-safeguard`](tooling/codex-usage-safeguard/) owns the local
   quota observer, validated app connection renewal, and operating procedure.
+- [`policy/agent-autonomy.md`](policy/agent-autonomy.md) is the canonical
+  agent-autonomy policy that the operator's repositories copy into their
+  `AGENTS.md`, with a check that a copy still matches it.
 - `.scratch` contains unrelated experiments and is not a supported package
   surface.
 

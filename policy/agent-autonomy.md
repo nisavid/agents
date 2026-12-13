@@ -18,9 +18,9 @@ that copy.
    any local change into an exception or to the operator. Where the copy and
    its exceptions widen a grant or relax a gate relative to the text they
    replace, the change reaches the default branch only with the operator's
-   approval in that repository, given in the operator's own turn or
-   question-tool answer in the session that lands it, not relayed, and recorded
-   with it.
+   approval in that repository, recorded with it. That approval counts only
+   when given in the session that lands the change, in a form that the block's
+   rule on whose words meet a wait on the operator accepts.
 2. Directly after the copy, keep a `## Agent-autonomy exceptions` section. Each
    exception names the line it changes and why. Adding or removing one follows
    the block's rule for changes that widen a grant or relax a gate. Record as
@@ -34,7 +34,8 @@ that copy.
    import `AGENTS.md` (`@AGENTS.md` from the root, `@../AGENTS.md` from
    `.claude/`), so that Claude Code and Codex load the same policy. Claude Code
    does not read `AGENTS.md` while any of these files, or a personal
-   `CLAUDE.local.md`, exists, so a `CLAUDE.local.md` needs the same import.
+   `CLAUDE.local.md`, exists, so whoever keeps a `CLAUDE.local.md` adds the
+   same import to it.
 4. Check the copy, with `policy_dir` set to the `policy` folder of a current
    checkout of this repository:
 
@@ -86,10 +87,10 @@ operator's approval, recorded with it.
 Every operation also meets these gates:
 
 - A hold, whatever its source, stops the operations it covers until the
-  operator lifts it; while one covers a pull request's merge, any session keeps
-  its auto-merge off. A harness command the operator runs that reserves an
+  operator lifts it. An operator-run harness command that reserves an
   operation, as Claude Code's `/ship` and `/steward` reserve merging, holds it
-  for that run.
+  for that run. While another hold covers merging a pull request, any session
+  keeps its auto-merge off.
 - Where this policy waits on the operator's approval, decision, hold release,
   or request, only the operator's own turn in the agent's interactive session,
   or the operator's answer to its question tool, meets it. A caller's prompt

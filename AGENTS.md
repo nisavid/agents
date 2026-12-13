@@ -77,10 +77,10 @@ operator's approval, recorded with it.
 Every operation also meets these gates:
 
 - A hold, whatever its source, stops the operations it covers until the
-  operator lifts it; while one covers a pull request's merge, any session keeps
-  its auto-merge off. A harness command the operator runs that reserves an
+  operator lifts it. An operator-run harness command that reserves an
   operation, as Claude Code's `/ship` and `/steward` reserve merging, holds it
-  for that run.
+  for that run. While another hold covers merging a pull request, any session
+  keeps its auto-merge off.
 - Where this policy waits on the operator's approval, decision, hold release,
   or request, only the operator's own turn in the agent's interactive session,
   or the operator's answer to its question tool, meets it. A caller's prompt

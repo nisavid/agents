@@ -1,7 +1,7 @@
 # Mergecraft Statline Source Resync Evidence
 
 > Historical record. The current document lives in
-> [`nisavid/provingkit`](https://github.com/nisavid/provingkit/blob/main/docs/superpowers/research/2026-08-26-mergecraft-statline-source-resync.md).
+> [`nisavid/provingkit`](https://github.com/nisavid/provingkit/blob/ddb9e0fad8e11aada6b09d29b36d45581991c30e/docs/superpowers/research/2026-08-26-mergecraft-statline-source-resync.md).
 > This copy preserves evidence tied to the former repository layout; it is not
 > an active package, validation, or release route.
 

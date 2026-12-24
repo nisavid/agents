@@ -1,7 +1,7 @@
 # Cross-repository implementation handoff
 
 > Historical record. The current document lives in
-> [`nisavid/provingkit`](https://github.com/nisavid/provingkit/blob/main/docs/superpowers/research/2026-08-24-cross-repository-implementation-handoff.md).
+> [`nisavid/provingkit`](https://github.com/nisavid/provingkit/blob/ddb9e0fad8e11aada6b09d29b36d45581991c30e/docs/superpowers/research/2026-08-24-cross-repository-implementation-handoff.md).
 > [Agents issue #41](https://github.com/nisavid/agents/issues/41) owns current
 > cross-repository coordination; this copy is not an active implementation or
 > release route.

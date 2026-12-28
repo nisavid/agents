@@ -47,6 +47,28 @@ enforces them through the `commit-msg` and `pre-push` hooks that
 Before publication, also run the checks documented by any touched tool under
 `tooling/`.
 
+## Cross-Harness Work
+
+A concern is cross-harness when it spans more than one agent harness: a rule,
+skill, tool binding, or shared behavior, and anything built to implement or
+enforce one, such as a hook. Work on it covers every harness it reaches across
+spec, architecture, design, implementation, tests, review, deployment, and
+regression coverage. A change that starts in one harness's part settles what it
+means for the others before it ships.
+
+Keep one source for what the harnesses share, and let their parts differ only
+where the harnesses differ. Test each part in its own harness, and against the
+same cases wherever parts share a contract. Evidence from one harness does not
+stand in for another.
+
+Have an agent in each harness the change reaches review it; a review in one
+harness does not stand in for a review in another. The applicable review policy
+still decides how deep each review goes and when it ends.
+
+When a harness is deferred or unsupported, state which and why in the spec and
+pull request, track what remains, and never claim coverage for an omitted
+harness.
+
 ## Operating Policy
 
 - This repository uses agentic engineering and operations. Agents should perform assigned tasks autonomously until they reach a boundary that requires stakeholder policy or an unavailable control surface.

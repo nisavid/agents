@@ -540,3 +540,140 @@ class CompletionTests(unittest.TestCase):
             health = run(self.config, self.root, once=True, observe_only=True)
         self.assertEqual(health['accounts']['main']['status'], 'healthy')
         self.assertEqual(health['accounts']['main']['protectiveStop']['status'], 'unconfirmed')
+
+    def test_strict_reader_rejects_oversized_nan_duplicate_and_nested_completion_files(self):
+        import hashlib
+        from status import status
+        from storage import MAX_PRIVATE_BYTES
+        self.assertEqual(self.produce().returncode, 0)
+        pointer_path = self.root / 'pause-completion-main.json'
+        valid_pointer = pointer_path.read_bytes()
+        archive_directory = self.root / 'pause-completions'
+        valid_archive = json.loads(valid_pointer)['sha256']
+        record_json = json.dumps(self.record)
+        hostile_records = {
+            'oversized': (record_json[:-1] + ',"pad":"' + 'x' * MAX_PRIVATE_BYTES + '"}').encode('utf-8'),
+            'nan': record_json.replace('"observedAt": 20', '"observedAt": NaN').encode('utf-8'),
+            'infinity': record_json.replace('"observedAt": 20', '"observedAt": Infinity').encode('utf-8'),
+            'duplicate_key': record_json.replace('"observedAt": 20', '"observedAt": 10, "observedAt": 20').encode('utf-8'),
+            'deeply_nested': (b'[' * 60000 + b'0' + b']' * 60000),
+        }
+        hostile_pointers = {
+            'oversized': (f'{{"schemaVersion":1,"sha256":"{valid_archive}","pad":"'
+                          + 'x' * MAX_PRIVATE_BYTES + '"}').encode('utf-8'),
+            'nan': f'{{"schemaVersion":1,"sha256":"{valid_archive}","extra":NaN}}'.encode('utf-8'),
+            'duplicate_key': f'{{"schemaVersion":1,"sha256":"{"0" * 64}","sha256":"{valid_archive}"}}'.encode('utf-8'),
+            'deeply_nested': (b'[' * 60000 + b'0' + b']' * 60000),
+        }
+        for case, payload in hostile_records.items():
+            with self.subTest(target='record_cli', case=case):
+                input_path = self.root / 'hostile-input.json'
+                input_path.write_bytes(payload)
+                input_path.chmod(0o600)
+                result = subprocess.run([
+                    sys.executable, '-B', str(PACKAGE / 'record_pause_completion.py'),
+                    '--config', str(self.config_path), '--state-dir', str(self.root),
+                    '--account', 'main', '--record', str(input_path)],
+                    text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 2, (case, result.stderr))
+            with self.subTest(target='archive', case=case):
+                digest = hashlib.sha256(payload).hexdigest()
+                archived = archive_directory / (digest + '.json')
+                archived.write_bytes(payload)
+                archived.chmod(0o600)
+                save(pointer_path, {'schemaVersion': 1, 'sha256': digest})
+                self.assertEqual(
+                    status(self.config_path, self.root)['episodes']['main']['protectiveStop']['status'],
+                    'unconfirmed')
+                archived.unlink()
+        for case, payload in hostile_pointers.items():
+            with self.subTest(target='pointer', case=case):
+                pointer_path.write_bytes(payload)
+                pointer_path.chmod(0o600)
+                self.assertEqual(
+                    status(self.config_path, self.root)['episodes']['main']['protectiveStop']['status'],
+                    'unconfirmed')
+        pointer_path.write_bytes(valid_pointer)
+        pointer_path.chmod(0o600)
+        self.assertEqual(status(self.config_path, self.root)['episodes']['main']['protectiveStop']['status'], 'stopped')
+
+    def test_tampered_archive_rejects_digest_mismatch_before_json_parsing(self):
+        from pause_completion import read_archive
+        from status import status
+        self.assertEqual(self.produce().returncode, 0)
+        pointer = json.loads((self.root / 'pause-completion-main.json').read_text())
+        archive_directory = self.root / 'pause-completions'
+        archived = archive_directory / (pointer['sha256'] + '.json')
+        archived.write_bytes(b'not-even-json')
+        archived.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, 'completion_digest_mismatch'):
+            read_archive(archive_directory, pointer['sha256'])
+        self.assertEqual(
+            status(self.config_path, self.root)['episodes']['main']['protectiveStop'],
+            {'status': 'unconfirmed', 'reason': 'completion_digest_mismatch'})
+
+    def test_status_binds_stop_evidence_to_pause_event_when_second_pause_opens_in_same_episode(self):
+        import copy
+        from unittest.mock import patch
+        from status import status
+        pinned = self.config['accounts'][1]
+        zero_no_reset = sample(100, resets=0)
+        zero_no_reset.update(email=pinned['email'], accountId=pinned['accountId'])
+        state, _ = advance({}, zero_no_reset, {**pinned, 'alsoCurrentMain': True}, now=10, policy=self.config['policy'])
+        save(self.root / 'daybreak.json', state)
+        episode_id = state['episode']['id']
+        first_pause = state['episode']['events'][0]
+        first_record = copy.deepcopy(self.record)
+        first_record.update(episodeId=episode_id, eventId=first_pause['id'],
+                            accountId=pinned['accountId'], identityGeneration=None, observedAt=15)
+        self.assertEqual(self.produce(first_record, account='daybreak').returncode, 0)
+        first_stop = status(self.config_path, self.root)['episodes']['daybreak']['protectiveStop']
+        self.assertEqual(first_stop['status'], 'stopped')
+        self.assertEqual(first_stop['episodeId'], episode_id)
+        self.assertEqual(first_stop['eventId'], first_pause['id'])
+
+        # Daybreak is no longer main (invalidating the first pause), then a reset becomes
+        # applicable and spending crosses threshold, opening a second pause in the same episode.
+        zero_with_reset = sample(100, resets=1, balance='1000')
+        zero_with_reset.update(email=pinned['email'], accountId=pinned['accountId'])
+        state, _ = advance(state, zero_with_reset, {**pinned, 'alsoCurrentMain': False},
+                           now=20, policy=self.config['policy'])
+        spent = sample(100, resets=1, balance='800')
+        spent.update(email=pinned['email'], accountId=pinned['accountId'])
+        state, _ = advance(state, spent, {**pinned, 'alsoCurrentMain': False},
+                           now=30, policy=self.config['policy'])
+        save(self.root / 'daybreak.json', state)
+        pauses = [e for e in state['episode']['events'] if e['kind'] == 'foreman_pause_required']
+        self.assertEqual(state['episode']['id'], episode_id)
+        self.assertEqual(len(pauses), 2)
+        self.assertTrue(pauses[0].get('invalidated'))
+        self.assertFalse(pauses[1].get('invalidated'))
+        self.assertNotEqual(pauses[0]['id'], pauses[1]['id'])
+
+        # Real on-disk read: earlier record for the invalidated pause is unconfirmed.
+        stop = status(self.config_path, self.root)['episodes']['daybreak']['protectiveStop']
+        self.assertEqual(stop['status'], 'unconfirmed')
+
+        # Snapshot drift in status.py: even if completion_status returns the earlier pause's
+        # confirmed record under the same episode id, status.py rejects it by pause event id.
+        with patch('status.completion_status', return_value=copy.deepcopy(first_stop)):
+            raced = status(self.config_path, self.root)['episodes']['daybreak']['protectiveStop']
+        self.assertEqual(raced, {'status': 'unconfirmed', 'reason': 'completion_event_changed'})
+
+        # An invalidated pause with no replacement pause also rejects the earlier record in status.py.
+        no_second = copy.deepcopy(state)
+        no_second['episode']['events'] = [pauses[0]]
+        save(self.root / 'daybreak.json', no_second)
+        with patch('status.completion_status', return_value=copy.deepcopy(first_stop)):
+            invalidated_only = status(self.config_path, self.root)['episodes']['daybreak']['protectiveStop']
+        self.assertEqual(invalidated_only, {'status': 'unconfirmed', 'reason': 'completion_event_changed'})
+
+        # Recording stop evidence for the second pause event confirms it cleanly.
+        save(self.root / 'daybreak.json', state)
+        second_record = copy.deepcopy(first_record)
+        second_record.update(eventId=pauses[1]['id'], observedAt=35)
+        self.assertEqual(self.produce(second_record, account='daybreak').returncode, 0)
+        second_stop = status(self.config_path, self.root)['episodes']['daybreak']['protectiveStop']
+        self.assertEqual(second_stop['status'], 'stopped')
+        self.assertEqual(second_stop['episodeId'], episode_id)
+        self.assertEqual(second_stop['eventId'], pauses[1]['id'])

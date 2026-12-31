@@ -1,6 +1,6 @@
 """Explicit private installation configuration; no credential mutation."""
 from pathlib import Path
-from storage import read_private, private_directory
+from storage import read_private_strict, private_directory
 
 
 def runtime_arguments(parser):
@@ -9,7 +9,7 @@ def runtime_arguments(parser):
 
 
 def load_config(path, state_dir):
-    config = read_private(path)
+    config = read_private_strict(path)
     if not isinstance(config, dict):
         raise ValueError('private_configuration_required')
     state = Path(state_dir).resolve()

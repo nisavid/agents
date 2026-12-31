@@ -940,5 +940,156 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(delivery_status(config,root)['mode'],'maintenance')
             self.assertEqual(state['episode']['events'][0]['deliveries']['parent']['status'],'submitted')
 
+    def test_deeply_nested_activation_record_gives_maintenance_and_continues_observer_poll(self):
+        from status import status
+        from storage import MAX_PRIVATE_BYTES
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); config = self.config(root)
+            config_path = root / 'config.json'
+            save(config_path, config)
+            binding = configuration_binding(config)
+            nested = (f'{{"mode":"active","binding":"{binding}","reference":"fixture-approval","extra":'
+                      + '[' * 60000 + '0' + ']' * 60000 + '}').encode('utf-8')
+            self.assertLess(len(nested), MAX_PRIVATE_BYTES)
+            activation_path = root / 'activation.json'
+            activation_path.write_bytes(nested)
+            activation_path.chmod(0o600)
+            self.assertEqual(delivery_status(config, root),
+                             {'mode': 'maintenance', 'reason': 'activation_record_unreadable'})
+            self.assertEqual(status(config_path, root)['delivery'],
+                             {'mode': 'maintenance', 'reason': 'activation_record_unreadable'})
+            def read(account, **kwargs):
+                value = sample(100, resets=0)
+                if account['name'] == 'daybreak': value.update({k: account[k] for k in ('email', 'accountId')})
+                return value
+            with patch('controller.read_account', side_effect=read), \
+                 patch('controller.default_identity', return_value={k: ACCOUNT[k] for k in ('email', 'accountId')}), \
+                 patch('controller.Transport') as transport, patch.dict(os.environ, {}, clear=True):
+                health = run(config, root, once=True)
+            self.assertEqual(health['delivery'], {'mode': 'maintenance', 'reason': 'activation_record_unreadable'})
+            self.assertEqual(health['accounts']['main']['observationStatus'], 'healthy')
+            self.assertEqual(health['accounts']['daybreak']['observationStatus'], 'healthy')
+            transport.assert_not_called()
+            self.assertFalse(json.loads((root / 'main.json').read_text())['episode']['events'][0].get('deliveries'))
+
+    def test_fifo_activation_record_gives_maintenance_and_continues_observer_poll(self):
+        import signal
+        from status import status
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); config = self.config(root)
+            config_path = root / 'config.json'
+            save(config_path, config)
+            os.mkfifo(root / 'activation.json', 0o600)
+            def read(account, **kwargs):
+                value = sample(100, resets=0)
+                if account['name'] == 'daybreak': value.update({k: account[k] for k in ('email', 'accountId')})
+                return value
+            def handle_timeout(signum, frame):
+                raise TimeoutError('fifo_activation_poll_timed_out')
+            previous = signal.signal(signal.SIGALRM, handle_timeout)
+            signal.alarm(5)
+            try:
+                self.assertEqual(delivery_status(config, root),
+                                 {'mode': 'maintenance', 'reason': 'activation_record_unreadable'})
+                self.assertEqual(status(config_path, root)['delivery'],
+                                 {'mode': 'maintenance', 'reason': 'activation_record_unreadable'})
+                with patch('controller.read_account', side_effect=read), \
+                     patch('controller.default_identity', return_value={k: ACCOUNT[k] for k in ('email', 'accountId')}), \
+                     patch('controller.Transport') as transport, patch.dict(os.environ, {}, clear=True):
+                    health = run(config, root, once=True)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+            self.assertEqual(health['delivery'], {'mode': 'maintenance', 'reason': 'activation_record_unreadable'})
+            self.assertEqual(health['accounts']['main']['observationStatus'], 'healthy')
+            self.assertEqual(health['accounts']['daybreak']['observationStatus'], 'healthy')
+            transport.assert_not_called()
+            self.assertFalse(json.loads((root / 'main.json').read_text())['episode']['events'][0].get('deliveries'))
+
+    def test_hostile_activation_records_never_read_as_active(self):
+        from storage import MAX_PRIVATE_BYTES
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); config = self.config(root)
+            binding = configuration_binding(config)
+            activation_path = root / 'activation.json'
+            cases = [
+                ('oversized', (f'{{"mode":"active","binding":"{binding}","reference":"ok","pad":"'
+                               + 'x' * MAX_PRIVATE_BYTES + '"}').encode('utf-8')),
+                ('nan', f'{{"mode":"active","binding":"{binding}","reference":"ok","at":NaN}}'.encode('utf-8')),
+                ('infinity', f'{{"mode":"active","binding":"{binding}","reference":"ok","at":Infinity}}'.encode('utf-8')),
+                ('float_overflow', f'{{"mode":"active","binding":"{binding}","reference":"ok","at":1e999}}'.encode('utf-8')),
+                ('neg_float_overflow', f'{{"mode":"active","binding":"{binding}","reference":"ok","at":-1e999}}'.encode('utf-8')),
+                ('duplicate_key', f'{{"mode":"maintenance","mode":"active","binding":"{binding}","reference":"ok"}}'.encode('utf-8')),
+            ]
+            for name, payload in cases:
+                with self.subTest(case=name):
+                    activation_path.unlink(missing_ok=True)
+                    activation_path.write_bytes(payload)
+                    activation_path.chmod(0o600)
+                    self.assertEqual(delivery_status(config, root),
+                                     {'mode': 'maintenance', 'reason': 'activation_record_unreadable'})
+
+            target = root / 'valid-activation.json'
+            save(target, {'mode': 'active', 'binding': binding, 'reference': 'ok'})
+            activation_path.unlink(missing_ok=True)
+            activation_path.symlink_to(target)
+            self.assertEqual(delivery_status(config, root),
+                             {'mode': 'maintenance', 'reason': 'activation_record_unreadable'})
+            activation_path.unlink()
+            activation_path.mkdir(mode=0o700)
+            self.assertEqual(delivery_status(config, root),
+                             {'mode': 'maintenance', 'reason': 'activation_record_unreadable'})
+            activation_path.rmdir()
+            save(activation_path, {'mode': 'active', 'binding': binding, 'reference': 'ok'})
+            activation_path.chmod(0o644)
+            self.assertEqual(delivery_status(config, root),
+                             {'mode': 'maintenance', 'reason': 'activation_record_unreadable'})
+            activation_path.chmod(0o600)
+            self.assertEqual(delivery_status(config, root), {'mode': 'active', 'reference': 'ok'})
+
+    def test_maintenance_activation_rejects_deep_and_nonstring_reference_and_continues_poll(self):
+        from status import status
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); config = self.config(root)
+            config_path = root / 'config.json'
+            save(config_path, config)
+            activation_path = root / 'activation.json'
+
+            def read(account, **kwargs):
+                value = sample(100, resets=0)
+                if account['name'] == 'daybreak': value.update({k: account[k] for k in ('email', 'accountId')})
+                return value
+
+            deep_maintenance = (
+                '{"mode":"maintenance","reference":' + '[' * 1000 + '0' + ']' * 1000 + '}'
+            ).encode('utf-8')
+            cases = [
+                ('depth_1000_reference', deep_maintenance, 'activation_record_unreadable'),
+                ('list_reference', b'{"mode":"maintenance","reference":["not-a-string"]}', 'activation_reference_missing'),
+                ('dict_reference', b'{"mode":"maintenance","reference":{"nested":true}}', 'activation_reference_missing'),
+                ('int_reference', b'{"mode":"maintenance","reference":42}', 'activation_reference_missing'),
+                ('blank_reference', b'{"mode":"maintenance","reference":"   "}', 'activation_reference_missing'),
+            ]
+            for name, payload, expected_reason in cases:
+                with self.subTest(case=name):
+                    activation_path.write_bytes(payload)
+                    activation_path.chmod(0o600)
+                    expected = {'mode': 'maintenance', 'reason': expected_reason}
+                    self.assertEqual(delivery_status(config, root), expected)
+                    self.assertNotIn('reference', delivery_status(config, root))
+                    self.assertEqual(status(config_path, root)['delivery'], expected)
+                    with patch('controller.read_account', side_effect=read), \
+                         patch('controller.default_identity', return_value={k: ACCOUNT[k] for k in ('email', 'accountId')}), \
+                         patch('controller.Transport') as transport, patch.dict(os.environ, {}, clear=True):
+                        health = run(config, root, once=True)
+                    self.assertEqual(health['delivery'], expected)
+                    self.assertEqual(health['accounts']['main']['observationStatus'], 'healthy')
+                    self.assertEqual(json.loads((root / 'health.json').read_text())['delivery'], expected)
+                    transport.assert_not_called()
+
+            save(activation_path, {'mode': 'maintenance', 'reference': 'operator-hold'})
+            self.assertEqual(delivery_status(config, root),
+                             {'mode': 'maintenance', 'reason': 'operator_maintenance', 'reference': 'operator-hold'})
+
 
 if __name__ == '__main__': unittest.main()

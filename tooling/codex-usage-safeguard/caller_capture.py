@@ -1,10 +1,9 @@
 """Read-only caller candidate from one constrained native tool invocation."""
 import hashlib
 import json
-import os
-import stat
 
 from native_bridge import NativeBridge, NativeBridgeError
+from storage import parse_strict_json, read_private_bytes, unique_object
 from transport import socket_identity
 
 
@@ -22,15 +21,6 @@ IDENTITY_ALIASES = {
     'toolCallId': ('openai/toolCallId', 'openai/tool_call_id', 'codexCallId', 'codex_call_id',
                    'callId', 'call_id'),
 }
-
-
-def unique_object(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ValueError('malformed_runtime_metadata')
-        value[key] = item
-    return value
 
 
 def runtime_identity(meta):
@@ -70,17 +60,10 @@ def runtime_identity(meta):
 def capture_settings(receipt_path, node_binary, native_bridge_script):
     settings = {'receipt': None, 'nodeBinary': node_binary, 'nativeBridgeScript': native_bridge_script}
     try:
-        fd = os.open(receipt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, 'rb') as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                return settings
-            raw = stream.read(65537)
-        if len(raw) > 65536:
-            return settings
-        settings['receipt'] = json.loads(raw, object_pairs_hook=unique_object)
+        raw = read_private_bytes(receipt_path, max_bytes=65536)
+        settings['receipt'] = parse_strict_json(raw)
         settings['receiptSha256'] = hashlib.sha256(raw).hexdigest()
-    except (OSError, ValueError, UnicodeError, RecursionError):
+    except (OSError, ValueError):
         pass
     return settings
 

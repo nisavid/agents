@@ -3,20 +3,38 @@ import copy
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
+import time
 import unittest
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from activation import configuration_binding, delivery_status, set_mode, decision_lock
 from controller import dispatch, run
-from native_bridge import NativeBridgeError
+from native_bridge import NativeBridge, NativeBridgeError
 from safeguard import advance
 from storage import save
+from transport import Transport
 from test_controller import ReceiptTransport
 from test_guard import ACCOUNT, sample
 from test_transport import CONFIG, FixtureBridge, TransportFixture
+
+
+BRIDGE_SERVER = '''
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request: continue
+    result = {}
+    if request['method'] == 'tools/call':
+        target = request['params']['arguments']['threadId']
+        reply = {'threadId': target, 'thread': {'id': target, 'title': 'Codex Foreman'}}
+        result = {'content': [{'type': 'text', 'text': json.dumps(reply)}]}
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+'''
 
 
 class RecipientRecoveryTests(TransportFixture):
@@ -248,12 +266,14 @@ class UnsentFallbackPauseTests(TransportFixture):
                                            and not e.get('invalidated')), None)})
             if not pending: raise PollsComplete
             begin()
+        # Only the loop's own sleep ends a poll; subprocess.wait also sleeps.
+        clock = SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=end_poll)
         begin()
         with patch('controller.read_account', side_effect=read), \
              patch('controller.default_identity', side_effect=default_identity), \
              patch('controller.Transport', new=lambda *args: manager), \
              patch.object(FixtureBridge, 'send', send or FixtureBridge.send), \
-             patch('controller.time.sleep', side_effect=end_poll), patch.dict(os.environ, {}, clear=True):
+             patch('controller.time', clock), patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(PollsComplete): run(self.config, self.root)
         return results
 
@@ -376,6 +396,53 @@ class UnsentFallbackPauseTests(TransportFixture):
         self.assertEqual({d['status'] for d in second['pause']['deliveries'].values()}, {'submitted'})
         self.assertEqual(third['sent'], [])
 
+    def polls_after_the_foreman_process_dies_before_its_first_send(self, reading):
+        """Two polls over real bridge processes; both accounts already have an unsent pause."""
+        self.other_reading = sample(100)
+        self.polls((self.BOTH_DOWN, self.reading(100)))
+        self.other_reading = None
+        self.polls((self.BOTH_DOWN, None))
+        self.other_reading = reading
+        script = self.root / 'bridge_server.py'; script.write_text(BRIDGE_SERVER)
+        calls = self.calls; bridges = []; killed = []
+        class ProcessBridge(NativeBridge):
+            def send(self, target, prompt):
+                if target == 'fixture-foreman' and not killed:
+                    killed.append(self); self.proc.kill()
+                    os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOWAIT)  # Dead, but not yet reaped.
+                super().send(target, prompt)
+                calls.append((None, 'send', target))
+        def start(config, route):
+            bridges.append(ProcessBridge({**config, 'nodeBinary': sys.executable,
+                                          'nativeBridgeScript': str(script)}, route['pipe']))
+            self.addCleanup(bridges[-1].proc.wait); self.addCleanup(bridges[-1].proc.kill)
+            return bridges[-1]
+        def manager(config):
+            return Transport(self.root, config, factory=start, notifier=self.alerts.append, clock=lambda: self.now)
+        step = (self.UP, reading and self.reading(100))
+        with patch.object(self, 'manager', manager):
+            polls = self.polls(step, step)
+        self.assertEqual(len(killed), 1)
+        for bridge in bridges:
+            self.assertIsNotNone(bridge.proc.returncode)
+            self.assertTrue(bridge.proc.stdin.closed and bridge.proc.stdout.closed)
+        main = json.loads((self.root / 'main.json').read_text())['episode']['events'][-1]
+        self.assertEqual(main['deliveries']['foreman']['status'], 'outcome_unknown')
+        return polls
+
+    def test_dead_bridge_process_on_a_failed_read_leaves_the_other_pause_for_the_next_poll(self):
+        first, second = self.polls_after_the_foreman_process_dies_before_its_first_send(None)
+        self.assertEqual(self.receipts(first), {})
+        self.assertEqual(first['health']['fallbackDelivery'], 'unconfirmed')
+        self.assertEqual(second['sent'], ['fixture-foreman', 'fixture-parent'])
+        self.assertEqual(second['health']['fallbackDelivery'], 'submitted')
+
+    def test_dead_bridge_process_on_a_successful_read_leaves_the_other_pause_for_the_next_poll(self):
+        first, second = self.polls_after_the_foreman_process_dies_before_its_first_send(sample(100))
+        self.assertEqual(self.receipts(first), {})
+        self.assertEqual(second['sent'].count('fixture-foreman'), 1)
+        self.assertEqual(second['pause']['deliveries']['foreman']['status'], 'submitted')
+
     def test_failed_read_ignores_a_ledger_from_the_previously_pinned_account(self):
         old = {k: self.pinned[k] for k in ('email', 'accountId')}
         new = {'email': 'new-daybreak@example.test', 'accountId': 'new-daybreak'}
@@ -404,6 +471,23 @@ class UnsentFallbackPauseTests(TransportFixture):
             self.assertEqual(poll['sent'], [])
             self.assertEqual(poll['events'], unsent['events'])
             self.assertNotIn('fallbackDelivery', poll['health'])
+
+    def test_allowance_restored_while_daybreak_covers_main_ends_mains_unsent_pause(self):
+        self.subject = ACCOUNT
+        own = {k: self.pinned[k] for k in ('email', 'accountId')}
+        daybreak = self.root / 'daybreak.json'; before = daybreak.read_bytes()
+        for while_covered, sent in (((50,), []), ((50, None), []), ((None,), ['fixture-foreman', 'fixture-parent'])):
+            with self.subTest(while_covered=while_covered):
+                for name in ('main.json', 'main-selection.json'): (self.root / name).unlink(missing_ok=True)
+                *_, unsent = self.polls((self.BOTH_DOWN, self.reading(100)), (self.BOTH_DOWN, None))
+                self.assertEqual(self.receipts(unsent), {})
+                daybreak.unlink()
+                self.pin_daybreak_to(**{k: ACCOUNT[k] for k in ('email', 'accountId')})
+                for poll in self.polls(*((self.BOTH_DOWN, self.reading(used)) for used in while_covered)):
+                    self.assertEqual(poll['health']['status'], 'covered_by_daybreak')
+                daybreak.write_bytes(before); self.pin_daybreak_to(**own)
+                poll, = self.polls((self.UP, None))
+                self.assertEqual(poll['sent'], sent)
 
     def test_unsent_spending_pause_reaches_recovered_foreman_once_while_read_fails(self):
         polls = self.polls((self.BOTH_DOWN, self.reading(100, balance='790')), (self.FOREMAN_DOWN, None),

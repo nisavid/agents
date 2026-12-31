@@ -91,6 +91,16 @@ class TransportTests(TransportFixture):
         transport.close()
         self.assertEqual(self.manager().connection().for_recipient('foreman').route, second)
 
+    def test_close_clears_every_destination_when_one_bridge_fails_to_close(self):
+        self.publish(self.route('app.sock')); transport = self.manager(); transport.connection()
+        foreman, parent = (transport.for_recipient(role) for role in ('foreman', 'parent'))
+        def fail(): raise OSError('fixture_close_failed')
+        foreman.close = fail
+        transport.close()
+        self.assertTrue(parent.closed)
+        self.assertIsNone(transport.for_recipient('foreman'))
+        self.assertIsNone(transport.for_recipient('parent'))
+
     def test_rejected_registration_latches_one_actionable_alert_until_recovery(self):
         pipe = self.route('rejected.sock', 'deny'); self.publish(pipe)
         transport = self.manager()

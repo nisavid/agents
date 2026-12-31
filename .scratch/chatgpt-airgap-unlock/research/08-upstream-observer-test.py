@@ -512,7 +512,12 @@ def test_huge_content_length(h: Harness) -> None:
     for label, method, huge_cl in (
         ("5000-digit Content-Length", "POST", b"9" * 5000),
         ("20-digit Content-Length", "POST", b"9" * 20),
-        ("over-cap Content-Length", "GET", b"1000000000"),
+        (
+            "just-over-cap Content-Length",
+            "POST",
+            str(64 * 1024 * 1024 + 1).encode("ascii"),
+        ),
+        ("over-cap Content-Length", "POST", b"1000000000"),
     ):
         h.reject_request(
             build_request(
@@ -573,6 +578,156 @@ def test_mid_block_from_line(h: Harness) -> None:
         "mid-block From line in response",
         forbidden=(b"From ", b"X-Before-Bad", b"X-After-From", b"upstream-body"),
         path="/mid-from-resp",
+    )
+
+
+def test_last_from_line(h: Harness) -> None:
+    for label_suffix, from_line in (
+        ("full mbox", b"From sender@example.com Thu Jan 01 00:00:00 1970\r\n"),
+        ("bare From space", b"From \r\n"),
+    ):
+        h.reject_request(
+            build_request(path="/last-from-req", headers=from_line),
+            f"last-line From ({label_suffix}) in request",
+        )
+        h.reject_response(
+            build_response(
+                b"X-Before-Bad: must-not-relay\r\n"
+                b"Content-Length: 13\r\n"
+                + from_line,
+                include_content_length=False,
+            ),
+            f"last-line From ({label_suffix}) in response",
+            forbidden=(b"From ", b"X-Before-Bad", b"upstream-body"),
+            path="/last-from-resp",
+        )
+    # A legitimate From header (colon immediately after From) remains accepted.
+    h.upstream.reset(
+        build_response(
+            b"Content-Type: text/plain\r\nFrom: upstream@example.com\r\n",
+            body=b"ok",
+        )
+    )
+    before = h.evidence()
+    status, head, body = parse_raw_response(
+        h.send(
+            build_request(
+                path="/valid-from-header",
+                headers=b"From: client@example.com\r\n",
+            )
+        )
+    )
+    assert status == 200, f"expected 200 for valid From header, got {status}"
+    assert b"From: upstream@example.com" in head
+    assert body == b"ok"
+    forwarded = h.upstream.snapshot_requests()
+    assert len(forwarded) == 1
+    assert b"From: client@example.com" in forwarded[0][0]
+    assert h.evidence()[len(before) :] == [
+        {"exact_upstream_token": True, "inbound_token_reused": False}
+    ]
+
+
+def test_empty_first_line_folded_headers(h: Harness) -> None:
+    for label_suffix, raw_header in (
+        ("space continuation", b"X-A:\r\n value\r\n"),
+        ("tab continuation", b"X-A:\r\n\tvalue\r\n"),
+        ("non-empty tab continuation", b"X-Folded: first\r\n\tsecond\r\n"),
+    ):
+        h.reject_request(
+            build_request(path="/folded-empty-req", headers=raw_header),
+            f"folded request header ({label_suffix})",
+        )
+        h.reject_response(
+            build_response(
+                b"Content-Type: text/plain\r\n"
+                b"X-Before-Bad: must-not-relay\r\n"
+                + raw_header
+            ),
+            f"folded response header ({label_suffix})",
+            forbidden=(b"X-A", b"X-Folded", b"X-Before-Bad", b"upstream-body"),
+            path="/folded-empty-resp",
+        )
+    h.reject_request(
+        build_request(path="/leading-tab-req", leading=b"\tX-Leading-Tab: v\r\n"),
+        "first header line starting with tab in request",
+    )
+    h.reject_response(
+        build_response(b"\tX-Leading-Tab: v\r\nX-Before-Bad: must-not-relay\r\n"),
+        "first header line starting with tab in response",
+        forbidden=(b"X-Leading-Tab", b"X-Before-Bad", b"upstream-body"),
+        path="/leading-tab-resp",
+    )
+
+
+def test_leading_whitespace_start_lines_allowed(h: Harness) -> None:
+    for label, prefix in (("space", b" "), ("tab", b"\t")):
+        # Request line starting with space or tab must not be refused as a continuation line.
+        h.upstream.reset()
+        before = h.evidence()
+        raw_req = (
+            prefix
+            + b"GET /leading-ws-req HTTP/1.1\r\n"
+            + b"Host: 127.0.0.1\r\n"
+            + EXPECTED_AUTH_HEADER
+            + b"\r\n"
+        )
+        status, _, body = parse_raw_response(h.send(raw_req))
+        assert status == 200, (
+            f"expected 200 for request line starting with {label}, got {status}"
+        )
+        assert body == b"ok"
+        assert len(h.upstream.snapshot_requests()) == 1
+        assert h.evidence()[len(before) :] == [
+            {"exact_upstream_token": True, "inbound_token_reused": False}
+        ]
+
+        # Response status line starting with space or tab must not be refused.
+        h.upstream.reset(
+            prefix + b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        )
+        before = h.evidence()
+        status, _, body = parse_raw_response(
+            h.send(build_request(path="/leading-ws-resp"))
+        )
+        assert status == 200, (
+            f"expected 200 for status line starting with {label}, got {status}"
+        )
+        assert body == b"ok"
+        assert h.evidence()[len(before) :] == [
+            {"exact_upstream_token": True, "inbound_token_reused": False}
+        ]
+
+    # 100 Continue followed by a leading-space final status line must succeed.
+    h.upstream.reset(
+        b"HTTP/1.1 100 Continue\r\n"
+        b"X-Interim: ok\r\n"
+        b"\r\n"
+        b" HTTP/1.1 200 OK\r\n"
+        b"Content-Length: 2\r\n"
+        b"\r\n"
+        b"ok"
+    )
+    status, _, body = parse_raw_response(
+        h.send(build_request(path="/continue-leading-space"))
+    )
+    assert status == 200, f"expected 200 after 100 Continue, got {status}"
+    assert body == b"ok"
+
+    # Bad headers after 100 Continue must still be rejected with 502.
+    h.reject_response(
+        b"HTTP/1.1 100 Continue\r\n"
+        b"\r\n"
+        b"HTTP/1.1 200 OK\r\n"
+        b"X-Before-Bad: must-not-relay\r\n"
+        b"X-A:\r\n"
+        b" value\r\n"
+        b"Content-Length: 2\r\n"
+        b"\r\n"
+        b"ok",
+        "empty-first-line folded header after 100 Continue",
+        forbidden=(b"X-Before-Bad", b"X-A"),
+        path="/continue-bad-fold",
     )
 
 
@@ -855,6 +1010,9 @@ def main() -> None:
         test_empty_header_name,
         test_first_header_line_starts_with_space,
         test_mid_block_from_line,
+        test_last_from_line,
+        test_empty_first_line_folded_headers,
+        test_leading_whitespace_start_lines_allowed,
         test_get_with_nonzero_content_length,
         test_truncated_post_body,
         test_authorization_trailing_ows_stripped,

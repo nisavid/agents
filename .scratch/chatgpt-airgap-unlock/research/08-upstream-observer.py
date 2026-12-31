@@ -36,8 +36,8 @@ HEADER_PARSE_DEFECTS = (
 )
 
 
-class BareCRHeaderError(Exception):
-    """Raised when a raw HTTP header line contains a CR outside its final CRLF."""
+class InvalidRawHeaderError(Exception):
+    """Raised when a raw HTTP header line violates framing rules."""
 
 
 class TruncatedHeaderError(Exception):
@@ -70,19 +70,25 @@ def is_http09_request_line(raw_requestline: bytes) -> bool:
     return False
 
 
-class RejectBareCRFile:
-    """Wrap a binary stream to reject bare CR (and optionally EOF) in readline()."""
+class StrictHeaderFile:
+    """Wrap a binary stream to validate raw HTTP header lines in readline()."""
 
     def __init__(self, raw: Any, *, reject_eof: bool = False) -> None:
         self._raw = raw
         self._reject_eof = reject_eof
+        self.in_status_line = False
 
     def readline(self, size: int | None = -1) -> bytes:
         line = self._raw.readline() if size is None else self._raw.readline(size)
         if self._reject_eof and line == b"":
             raise TruncatedHeaderError("unexpected EOF before end of HTTP headers")
         if line_has_bare_cr(line, size):
-            raise BareCRHeaderError("bare CR in raw HTTP header line")
+            raise InvalidRawHeaderError("bare CR in raw HTTP header line")
+        if not self.in_status_line:
+            if line.startswith(b"From "):
+                raise InvalidRawHeaderError("From line in raw HTTP header block")
+            if line.startswith((b" ", b"\t")):
+                raise InvalidRawHeaderError("continuation line in raw HTTP header block")
         return line
 
     def __getattr__(self, name: str) -> Any:
@@ -90,12 +96,22 @@ class RejectBareCRFile:
 
 
 class StrictHTTPResponse(http.client.HTTPResponse):
+    def _read_status(self) -> tuple[str, int, str]:
+        reader = self.fp
+        if isinstance(reader, StrictHeaderFile):
+            reader.in_status_line = True
+            try:
+                return super()._read_status()
+            finally:
+                reader.in_status_line = False
+        return super()._read_status()
+
     def begin(self) -> None:
         if self.headers is not None or self.fp is None:
             super().begin()
             return
         raw_fp = self.fp
-        reader = RejectBareCRFile(raw_fp)
+        reader = StrictHeaderFile(raw_fp)
         self.fp = reader
         try:
             super().begin()
@@ -148,11 +164,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send_rejection(400)
             return False
         raw_rfile = self.rfile
-        reader = RejectBareCRFile(raw_rfile, reject_eof=True)
+        reader = StrictHeaderFile(raw_rfile, reject_eof=True)
         self.rfile = reader
         try:
             parsed = super().parse_request()
-        except (BareCRHeaderError, TruncatedHeaderError):
+        except (InvalidRawHeaderError, TruncatedHeaderError):
             self._send_rejection(400)
             return False
         finally:
@@ -254,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
             connection.request(self.command, self.path, body=body, headers=forwarded_headers)
             try:
                 response = connection.getresponse()
-            except BareCRHeaderError:
+            except InvalidRawHeaderError:
                 self._send_rejection(502)
                 return
             if has_header_parse_defect(response.headers):

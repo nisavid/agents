@@ -472,6 +472,66 @@ class UnsentFallbackPauseTests(TransportFixture):
             self.assertEqual(poll['events'], unsent['events'])
             self.assertNotIn('fallbackDelivery', poll['health'])
 
+    def main_polls_after_daybreak_is_pinned_to_its_account(self, ledger, *before):
+        """Run main's earlier polls, pin Daybreak to main with this ledger, then fail both reads twice."""
+        for name in ('main.json', 'main-selection.json'): (self.root / name).unlink(missing_ok=True)
+        self.subject = ACCOUNT; self.other_reading = sample(0)
+        self.pin_daybreak_to(email='old-daybreak@example.test', accountId='old-daybreak')
+        *_, earlier = self.polls(*before)
+        self.pin_daybreak_to(**{k: ACCOUNT[k] for k in ('email', 'accountId')})
+        path = self.root / 'daybreak.json'; path.unlink(missing_ok=True)
+        if ledger is not None: path.write_text(ledger if isinstance(ledger, str) else json.dumps(ledger))
+        self.other_reading = None
+        return earlier, *self.polls((self.UP, None), (self.UP, None))
+
+    def daybreak_ledger(self, *readings):
+        """A ledger that Daybreak recorded for main's account while it was also main."""
+        account = {**self.pinned, **{k: ACCOUNT[k] for k in ('email', 'accountId')}, 'alsoCurrentMain': True}
+        state = {}
+        for index, reading in enumerate(readings):
+            state, _ = advance(state, reading, account, now=10 + index, policy=self.config['policy'])
+        return state
+
+    def test_failed_read_raises_mains_pause_when_daybreak_names_the_same_account(self):
+        another_account = self.saved()
+        unreadable_only = self.daybreak_ledger(sample(None))
+        self.assertNotIn('episode', unreadable_only)
+        no_reset = self.daybreak_ledger(sample(100, resets=0))
+        self.assertEqual([e['kind'] for e in no_reset['episode']['events']], ['foreman_pause_required'])
+        for name, ledger in {'no ledger': None, "another account's ledger": another_account,
+                             'only unreadable readings': unreadable_only,
+                             'episode without a reset confirmation': no_reset}.items():
+            with self.subTest(daybreak=name):
+                pending, first, second = self.main_polls_after_daybreak_is_pinned_to_its_account(
+                    ledger, (self.UP, sample(100)))
+                self.assertEqual([e['kind'] for e in pending['events']], ['reset_confirmation_required'])
+                self.assertEqual(first['sent'], ['fixture-foreman', 'fixture-parent'])
+                self.assertEqual(first['pause']['reason'], self.REASON)
+                self.assertEqual({k: d['status'] for k, d in first['pause']['deliveries'].items()},
+                                 {'foreman': 'submitted', 'parent': 'submitted'})
+                self.assertEqual(first['health']['fallbackDelivery'], 'submitted')
+                self.assertEqual(second['sent'], [])
+
+    def test_failed_read_leaves_mains_retry_only_to_a_daybreak_ledger_of_that_account(self):
+        another_account = self.saved()
+        both_down = ((self.BOTH_DOWN, sample(100)), (self.BOTH_DOWN, None))
+        for name, ledger in {'no ledger': None, "another account's ledger": another_account,
+                             'unreadable ledger': '{'}.items():
+            with self.subTest(daybreak=name):
+                unsent, first, second = self.main_polls_after_daybreak_is_pinned_to_its_account(ledger, *both_down)
+                self.assertEqual(self.receipts(unsent), {})
+                self.assertEqual(first['sent'], ['fixture-foreman', 'fixture-parent'])
+                self.assertEqual(first['pause']['id'], unsent['pause']['id'])
+                self.assertEqual(set(first['pause']['deliveries']), {'foreman', 'parent'})
+                self.assertEqual(second['sent'], [])
+        with self.subTest(daybreak='its own ledger'):
+            unsent, first, second = self.main_polls_after_daybreak_is_pinned_to_its_account(
+                self.daybreak_ledger(sample(100)), *both_down)
+            self.assertEqual(first['sent'], ['fixture-foreman', 'fixture-parent'])  # Daybreak's own pause.
+            self.assertEqual(first['events'], unsent['events'])
+            self.assertNotIn('fallbackDelivery', first['health'])
+            self.assertEqual(second['sent'], [])
+
     def test_allowance_restored_while_daybreak_covers_main_ends_mains_unsent_pause(self):
         self.subject = ACCOUNT
         own = {k: self.pinned[k] for k in ('email', 'accountId')}

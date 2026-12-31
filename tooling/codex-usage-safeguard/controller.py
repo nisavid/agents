@@ -61,11 +61,6 @@ def ledger_belongs_to(state, account):
         not episode or identity_of(episode) == identity_of(account))
 
 
-def connection_lost(error):
-    """After an uncertain send, no other message may use the same connection."""
-    return isinstance(error, RuntimeError) and 'delivery_outcome_unknown' in str(error).split(';')
-
-
 def select_main_identity(root, template, reading):
     """Commit a server-validated main-account transition before classifying quota."""
     path = root / 'main.json'
@@ -380,7 +375,8 @@ def run(config, state_dir, *, once=False, observe_only=False):
                                                        'deliveryStatus': 'degraded' if armed else activation['mode'],
                                                        'errorType': type(error).__name__,
                                                        'reason': str(error) if isinstance(error, (RuntimeError, ValueError)) else 'read_or_dispatch_failed'}
-                            if bridge is not None and connection_lost(error):
+                            if (bridge is not None and isinstance(error, RuntimeError) and
+                                    'delivery_outcome_unknown' in str(error).split(';')):
                                 transport.close(); bridge = None
                             if not observation_acquired and armed and path.exists():
                                 pause = None
@@ -409,11 +405,10 @@ def run(config, state_dir, *, once=False, observe_only=False):
                                              fallback_event_ids={pause['id']},
                                              delivery_guard=lambda: delivery_status(config, state_dir)['mode'] == 'active',
                                              delivery_lock=lambda: decision_lock(state_dir))
-                                except Exception as fallback_error:
-                                    if bridge is not None and connection_lost(fallback_error):
-                                        transport.close(); bridge = None
-                                # Dispatch also raises for skipped backlog and for the
-                                # parent; the Foreman's receipt says who has the pause.
+                                except Exception:
+                                    # Dispatch also raises for skipped backlog and for the
+                                    # parent; the Foreman's receipt says who has the pause.
+                                    pass
                                 receipt = (pause or {}).get('deliveries', {}).get('foreman', {})
                                 health['accounts'][name]['fallbackDelivery'] = (
                                     'submitted' if receipt.get('status') == 'submitted' else 'unconfirmed')

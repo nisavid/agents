@@ -14,8 +14,8 @@ all runtime state remain private and outside releases.
   pending approval notifications. The app identity must also be rechecked before
   main-account actions; a null native account ID is not identity proof.
 - Daybreak pins both email and account ID in a distinct profile. If main selects
-  that same account, successful readings act only on Daybreak's episode, which also
-  applies the main no-reset rule. On a failed read each name
+  that same account, successful readings act only on Daybreak's episode, to which
+  the main no-reset rule also applies. On a failed read each name
   [acts on its own ledger](#delivery-after-a-failed-read).
 - Zero means a finite core primary or secondary `used_percent >= 100`. Rounded
   99.999%, chatpass, model-specific usage, and `allowed=false` alone do not qualify.
@@ -253,10 +253,15 @@ only while the pin differs. On a failed read main and Daybreak each act on their
 ledger, also when both are the same account, so one account can produce one pause
 from each.
 
-A send with an unknown outcome closes the connections, so the other account's
-pause waits unsent for the next poll.
+A send with an unknown outcome on a failed read does not close the connections, so
+the other name's pause can still go out in the same poll. A recipient's connection
+whose bridge process has exited, or whose pipe is broken, is not used again. That
+recipient counts as unavailable, so a pause not yet attempted stays unsent without a
+receipt, and the next poll opens a new connection. The other recipient's connection
+stays. After a successful read, an unknown outcome still closes both connections
+until the next poll.
 
-When a failed-read poll has a pause due to either recipient, that account's
+When a failed-read poll has a pause due to either recipient, that name's
 `fallbackDelivery` health is `submitted` if the Foreman's receipt is submitted,
 even when the parent or unrelated events remain unsent, and `unconfirmed`
 otherwise. It is also `unconfirmed` if the saved state cannot be read, and absent

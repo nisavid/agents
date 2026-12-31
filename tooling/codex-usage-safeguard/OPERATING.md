@@ -308,8 +308,8 @@ A route renewal alone never clears maintenance. This helper does not release
 Foreman holds or redeem quota resets.
 
 Changing the pinned Daybreak account is not supported yet. The old account's
-`daybreak.json` stays in place, so every reading of the new account ID is rejected
-with `state_account_mismatch` and no pause is raised for it. If the new account is
+`daybreak.json` stays in place, so every Daybreak reading of the new account ID is
+rejected with `state_account_mismatch` and raises no pause. If the new account is
 also main's account, main's successful readings are not checked either. If `status`
 shows that reason, treat the account as unprotected: record maintenance, restore the
 pin whose account ID matches `accountId` in `daybreak.json`, and restart the observer.

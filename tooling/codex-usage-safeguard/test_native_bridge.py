@@ -124,6 +124,32 @@ for line in sys.stdin:
                 self.assertEqual(caught.exception.kind, 'native_protocol_error')
                 self.assertNotIn('private invalid', repr(caught.exception.__dict__))
 
+    def test_connection_ended_by_a_running_process_is_reported_by_the_failed_call(self):
+        for closed, error in ((0, BrokenPipeError), (1, NativeBridgeError)):
+            with self.subTest(closed='stdin' if closed == 0 else 'stdout'), tempfile.TemporaryDirectory() as name:
+                script = Path(name) / 'server.py'
+                script.write_text(f'''
+import json, os, sys, time
+for line in sys.stdin:
+ request = json.loads(line)
+ if 'id' not in request: continue
+ last = request['method'] == 'tools/call'
+ if last and {closed} == 0: os.close(0)
+ value = {{'content': [{{'type': 'text', 'text': '{{}}'}}]}}
+ print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'result': value}}), flush=True)
+ if last: break
+if {closed} == 1: os.close(1)
+time.sleep(600)
+''')
+                bridge = NativeBridge({'nodeBinary': sys.executable, 'nativeBridgeScript': str(script),
+                    'nativeContext': {'threadId': 'owner', 'turnId': 'turn', 'host': 'host'}}, '/fixture/socket')
+                self.addCleanup(bridge.close)
+                bridge.call('read_thread', {})
+                self.assertFalse(bridge.exited)
+                with self.assertRaises(error): bridge.call('read_thread', {})
+                self.assertIsNone(bridge.proc.poll())
+                self.assertTrue(bridge.exited)
+
     def test_registration_and_exact_targets_survive_stdio_adapter(self):
         with tempfile.TemporaryDirectory() as name:
             script = Path(name) / 'server.py'; script.write_text(SERVER)

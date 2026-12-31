@@ -18,6 +18,8 @@ CONFIG = {'nativeContext': {'threadId': 'fixture-owner', 'turnId': 'fixture-turn
 
 
 class FixtureBridge:
+    exited = False
+
     def __init__(self, route, registry, calls):
         self.route = route; self.registry = registry; self.calls = calls; self.closed = False
 
@@ -90,6 +92,16 @@ class TransportTests(TransportFixture):
         self.assertEqual(self.alerts, [])
         transport.close()
         self.assertEqual(self.manager().connection().for_recipient('foreman').route, second)
+
+    def test_next_poll_replaces_only_a_recently_verified_connection_that_ended(self):
+        self.publish(self.route('app.sock')); transport = self.manager(); transport.connection()
+        foreman, parent = (transport.for_recipient(role) for role in ('foreman', 'parent'))
+        foreman.exited = True; self.now += 5
+        transport.connection()
+        self.assertTrue(foreman.closed)
+        self.assertIsNotNone(transport.for_recipient('foreman'))
+        self.assertIsNot(transport.for_recipient('foreman'), foreman)
+        self.assertIs(transport.for_recipient('parent'), parent)
 
     def test_close_clears_every_destination_when_one_bridge_fails_to_close(self):
         self.publish(self.route('app.sock')); transport = self.manager(); transport.connection()

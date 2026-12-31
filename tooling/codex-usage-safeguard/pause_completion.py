@@ -142,6 +142,11 @@ def record_completion(record, config, directory, name):
         bind(record, config, directory, name)
         payload = serialize(record)
         require(len(payload) <= MAX_PRIVATE_BYTES, 'completion_record_too_large')
+        try:
+            roundtripped = parse_strict_json(payload)
+        except ValueError:
+            raise ValueError('completion_record_unreadable') from None
+        require(roundtripped == record, 'completion_record_unreadable')
         latest = directory / f'pause-completion-{name}.json'
         pointer = read_pointer(latest)
         if pointer is not None:

@@ -794,3 +794,34 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(snapshot['episodes']['main']['protectiveStop']['status'], 'unknown')
         self.assertEqual(snapshot['observer']['accounts']['main']['protectiveStop'],
                          {'status': 'unconfirmed', 'reason': 'completion_record_superseded'})
+
+    def test_record_completion_rejects_record_failing_strict_roundtrip_without_writing(self):
+        import copy
+        from pause_completion import record_completion
+        self.assertEqual(self.produce().returncode, 0)
+        retained = self.retained_bytes()
+        unreadable = copy.deepcopy(self.record)
+        unreadable['observedAt'] = 10 ** 65
+        with self.assertRaisesRegex(ValueError, 'completion_record_unreadable'):
+            record_completion(unreadable, self.config, self.root, 'main')
+        self.assertEqual(self.retained_bytes(), retained)
+
+    def test_controller_written_health_matches_status_episode_protective_stop(self):
+        from unittest.mock import patch
+        from controller import run
+        from status import status
+        pinned = self.config['accounts'][1]
+        def read(account, **kwargs):
+            value = sample(100, resets=0)
+            if account['name'] == 'daybreak':
+                value.update(email=pinned['email'], accountId=pinned['accountId'])
+            return value
+        self.assertEqual(self.produce().returncode, 0)
+        with patch('controller.read_account', side_effect=read), \
+             patch('controller.default_identity', return_value={k: ACCOUNT[k] for k in ('email', 'accountId')}), \
+             patch.dict(os.environ, {}, clear=True):
+            run(self.config, self.root, once=True, observe_only=True)
+        snapshot = status(self.config_path, self.root)
+        episode_stop = snapshot['episodes']['main']['protectiveStop']
+        self.assertEqual(episode_stop['status'], 'stopped')
+        self.assertEqual(snapshot['observer']['accounts']['main']['protectiveStop'], episode_stop)

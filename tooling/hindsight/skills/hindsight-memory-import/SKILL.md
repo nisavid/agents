@@ -23,8 +23,16 @@ data-plane endpoint, or treat a novelty or deduplication heuristic as approval.
    timestamp, exact file/line provenance, deterministic tags, intended scope,
    relationship hints, and one coverage disposition for every source item.
 4. Validate the canonical projection and review every proposed novel,
-   duplicate, conflict, and omission disposition. Reordering input must not
-   change the projection digest.
+   duplicate, conflict, and omission disposition. Classify unsettled proposals
+   and recently reversed conventions as `omitted`
+   (`coverage_disposition == "omitted"`) with a bounded identifier
+   `coverage_reason` (no spaces, e.g., `unsettled-proposal` or
+   `recently-reversed-convention`; portable Markdown and JSONL manifests use
+   the closed keys `disposition` and `reason`) rather than retaining them, so
+   only settled, active facts and conventions enter canonical memory banks.
+   Any disposition reclassification updates the `ImportItem` and must be
+   re-projected with `project_import` before running `build_import_plan` in
+   step 5. Reordering input must not change the projection digest.
 5. Build the import plan with `build_import_plan`, binding it to the current
    controller plan digest and exact canonical target bank.
 6. Stop before apply. Show the exact import plan digest, coverage summary,
@@ -44,6 +52,11 @@ data-plane endpoint, or treat a novelty or deduplication heuristic as approval.
 ## Hard Boundaries
 
 - Keep source content and secrets out of controller ledgers and chat summaries.
+- Classify unsettled proposals and recently reversed conventions as `omitted`
+  (`coverage_disposition == "omitted"`) with a bounded identifier
+  `coverage_reason` (or `disposition` and `reason` in portable manifests)
+  rather than retaining them, so only settled, active facts and conventions
+  enter canonical memory banks.
 - Resume state skips an item only when its envelope matches the exact approved
   import-plan digest and exact canonical target bank and its entry matches the
   stable identity and full canonical `import_item_digest`. Legacy content-only

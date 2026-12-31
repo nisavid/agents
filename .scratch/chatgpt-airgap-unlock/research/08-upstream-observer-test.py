@@ -76,7 +76,7 @@ class FakeUpstream:
                     pass
 
     def _handle_client(self, conn: socket.socket) -> None:
-        conn.settimeout(2.0)
+        conn.settimeout(5.0)
         data = bytearray()
         while b"\r\n\r\n" not in data:
             chunk = conn.recv(65536)
@@ -120,11 +120,43 @@ def reserve_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def stop_process(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            process.kill()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def is_port_conflict_error(stderr_text: str) -> bool:
+    lower = stderr_text.lower()
+    return (
+        "address already in use" in lower
+        or "errno 98" in lower
+        or "errno 48" in lower
+        or "winerror 10048" in lower
+    )
+
+
+class _PortConflictError(Exception):
+    """Raised when another process owns or conflicts with the reserved observer port."""
+
+
 def wait_for_port(port: int, process: subprocess.Popen[bytes], stderr_path: Path) -> None:
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 20.0
     while True:
         if process.poll() is not None:
             stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+            if is_port_conflict_error(stderr_text):
+                raise _PortConflictError(
+                    f"observer port 127.0.0.1:{port} already in use: {stderr_text}"
+                )
             raise RuntimeError(
                 f"observer exited early with code {process.returncode}: {stderr_text}"
             )
@@ -135,6 +167,83 @@ def wait_for_port(port: int, process: subprocess.Popen[bytes], stderr_path: Path
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"observer did not start listening on 127.0.0.1:{port}")
             time.sleep(0.02)
+
+
+def start_observer(
+    upstream: FakeUpstream,
+    evidence_path: Path,
+    stderr_path: Path,
+    env: dict[str, str],
+    *,
+    max_attempts: int = 10,
+) -> tuple[subprocess.Popen[bytes], int]:
+    last_error = "no startup attempts completed"
+    for attempt in range(1, max_attempts + 1):
+        observer_port = reserve_loopback_port()
+        evidence_path.unlink(missing_ok=True)
+        with stderr_path.open("wb") as stderr_file:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(OBSERVER),
+                    str(observer_port),
+                    str(upstream.port),
+                    str(evidence_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+                env=env,
+            )
+        try:
+            wait_for_port(observer_port, process, stderr_path)
+            if process.poll() is not None:
+                stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+                if is_port_conflict_error(stderr_text):
+                    raise _PortConflictError(stderr_text)
+                raise RuntimeError(
+                    f"observer exited early with code {process.returncode}: {stderr_text}"
+                )
+            probe_token = f"{os.getpid()}-{attempt}-{time.monotonic_ns()}"
+            probe_path = f"/_startup_probe/{probe_token}"
+            probe_body = f"probe:{probe_token}".encode("ascii")
+            upstream.reset(build_response(body=probe_body))
+            probe_harness = Harness(observer_port, upstream, evidence_path, stderr_path)
+            try:
+                raw_resp = probe_harness.send(build_request(path=probe_path), timeout=5.0)
+                status, _, body = parse_raw_response(raw_resp)
+            except (OSError, AssertionError, ValueError) as exc:
+                raise _PortConflictError(
+                    f"startup probe on 127.0.0.1:{observer_port} failed: {exc}"
+                ) from exc
+            expected_req_line = f"GET {probe_path} HTTP/1.1\r\n".encode("ascii")
+            forwarded = upstream.snapshot_requests()
+            reached_own_upstream = any(
+                head.startswith(expected_req_line) for head, _ in forwarded
+            )
+            if (
+                process.poll() is not None
+                or status != 200
+                or body != probe_body
+                or not reached_own_upstream
+                or len(probe_harness.evidence()) != 1
+            ):
+                raise _PortConflictError(
+                    f"startup probe on 127.0.0.1:{observer_port} did not reach this run's upstream"
+                )
+            upstream.reset()
+            evidence_path.unlink(missing_ok=True)
+            return process, observer_port
+        except _PortConflictError as exc:
+            last_error = str(exc)
+            stop_process(process)
+            upstream.reset()
+            evidence_path.unlink(missing_ok=True)
+        except BaseException:
+            stop_process(process)
+            raise
+    raise RuntimeError(
+        f"failed to start observer on an exclusive port after {max_attempts} attempts: {last_error}"
+    )
 
 
 def parse_raw_response(raw: bytes) -> tuple[int, bytes, bytes]:
@@ -179,15 +288,30 @@ def build_response(
 
 
 class Harness:
-    def __init__(self, port: int, upstream: FakeUpstream, evidence_path: Path) -> None:
+    def __init__(
+        self,
+        port: int,
+        upstream: FakeUpstream,
+        evidence_path: Path,
+        stderr_path: Path,
+    ) -> None:
         self.port = port
         self.upstream = upstream
         self.evidence_path = evidence_path
+        self.stderr_path = stderr_path
 
-    def send(self, payload: bytes) -> bytes:
-        with socket.create_connection(("127.0.0.1", self.port), timeout=5.0) as client:
-            client.settimeout(5.0)
+    def send(
+        self,
+        payload: bytes,
+        *,
+        shutdown_write: bool = False,
+        timeout: float = 5.0,
+    ) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=timeout) as client:
+            client.settimeout(timeout)
             client.sendall(payload)
+            if shutdown_write:
+                client.shutdown(socket.SHUT_WR)
             chunks: list[bytes] = []
             while True:
                 chunk = client.recv(65536)
@@ -204,10 +328,23 @@ class Harness:
         ]
         return [json.loads(line) for line in lines]
 
-    def reject_request(self, raw_req: bytes, label: str) -> None:
+    def stderr_text(self) -> str:
+        if not self.stderr_path.exists():
+            return ""
+        return self.stderr_path.read_text(encoding="utf-8", errors="replace")
+
+    def reject_request(
+        self,
+        raw_req: bytes,
+        label: str,
+        *,
+        shutdown_write: bool = False,
+    ) -> None:
         self.upstream.reset()
         before = self.evidence()
-        status, _, _ = parse_raw_response(self.send(raw_req))
+        status, _, _ = parse_raw_response(
+            self.send(raw_req, shutdown_write=shutdown_write)
+        )
         assert status == 400, f"expected 400 for {label}, got {status}"
         assert self.upstream.snapshot_requests() == [], f"{label} reached upstream"
         assert self.evidence() == before, f"{label} wrote evidence"
@@ -389,8 +526,191 @@ def test_huge_content_length(h: Harness) -> None:
 
 def test_duplicate_authorization(h: Harness) -> None:
     h.reject_request(
-        build_request(path="/dup-auth", headers=FORBIDDEN_AUTH_HEADER),
-        "duplicate Authorization",
+        build_request(
+            path="/dup-auth",
+            headers=f"authorization: Bearer {FORBIDDEN_TOKEN}\r\n".encode("ascii"),
+        ),
+        "duplicate Authorization with differing capitalization",
+    )
+
+
+def test_empty_header_name(h: Harness) -> None:
+    h.reject_request(
+        build_request(path="/empty-name-req", headers=b":v\r\n"),
+        "empty header name in request",
+    )
+    h.reject_response(
+        build_response(b"X-Before-Bad: must-not-relay\r\n:v\r\n"),
+        "empty header name in response",
+        forbidden=(b"X-Before-Bad", b"upstream-body"),
+        path="/empty-name-resp",
+    )
+
+
+def test_first_header_line_starts_with_space(h: Harness) -> None:
+    h.reject_request(
+        build_request(path="/leading-space-req", leading=b" X-Leading-Space: v\r\n"),
+        "first header line starting with space in request",
+    )
+    h.reject_response(
+        build_response(b" X-Leading-Space: v\r\nX-Before-Bad: must-not-relay\r\n"),
+        "first header line starting with space in response",
+        forbidden=(b"X-Leading-Space", b"X-Before-Bad", b"upstream-body"),
+        path="/leading-space-resp",
+    )
+
+
+def test_mid_block_from_line(h: Harness) -> None:
+    from_line = b"From sender@example.com Thu Jan 01 00:00:00 1970\r\n"
+    h.reject_request(
+        build_request(path="/mid-from-req", headers=from_line + b"X-After-From: ok\r\n"),
+        "mid-block From line in request",
+    )
+    h.reject_response(
+        build_response(
+            b"X-Before-Bad: must-not-relay\r\n" + from_line + b"X-After-From: ok\r\n"
+        ),
+        "mid-block From line in response",
+        forbidden=(b"From ", b"X-Before-Bad", b"X-After-From", b"upstream-body"),
+        path="/mid-from-resp",
+    )
+
+
+def test_get_with_nonzero_content_length(h: Harness) -> None:
+    h.reject_request(
+        build_request(
+            method="GET",
+            path="/get-nonzero-cl",
+            headers=b"Content-Length: 5\r\n",
+            body=b"hello",
+        ),
+        "GET with non-zero Content-Length and body",
+    )
+    h.reject_request(
+        build_request(
+            method="GET",
+            path="/get-nonzero-cl-no-body",
+            headers=b"Content-Length: 1\r\n",
+        ),
+        "GET with non-zero Content-Length without body",
+        shutdown_write=True,
+    )
+    # GET with Content-Length: 0 remains accepted.
+    h.upstream.reset()
+    before = h.evidence()
+    status, _, body = parse_raw_response(
+        h.send(build_request(method="GET", path="/get-zero-cl", headers=b"Content-Length: 0\r\n"))
+    )
+    assert status == 200, f"expected 200 for GET with Content-Length: 0, got {status}"
+    assert body == b"ok"
+    assert len(h.upstream.snapshot_requests()) == 1
+    assert h.evidence()[len(before) :] == [
+        {"exact_upstream_token": True, "inbound_token_reused": False}
+    ]
+
+
+def test_truncated_post_body(h: Harness) -> None:
+    h.reject_request(
+        build_request(
+            method="POST",
+            path="/truncated-post-partial",
+            headers=b"Content-Length: 5\r\n",
+            body=b"hel",
+        ),
+        "POST truncated mid-body",
+        shutdown_write=True,
+    )
+    h.reject_request(
+        build_request(
+            method="POST",
+            path="/truncated-post-empty",
+            headers=b"Content-Length: 5\r\n",
+            body=b"",
+        ),
+        "POST truncated immediately after blank line",
+        shutdown_write=True,
+    )
+    h.reject_request(
+        b"POST /truncated-before-blank HTTP/1.1\r\n"
+        b"Host: 127.0.0.1\r\n"
+        + EXPECTED_AUTH_HEADER
+        + b"Content-Length: 5\r\n",
+        "POST closed before header-terminating blank line",
+        shutdown_write=True,
+    )
+    h.reject_request(
+        b"POST /truncated-before-blank-zero HTTP/1.1\r\n"
+        b"Host: 127.0.0.1\r\n"
+        + EXPECTED_AUTH_HEADER
+        + b"Content-Length: 0\r\n",
+        "POST with Content-Length: 0 closed before blank line",
+        shutdown_write=True,
+    )
+    h.reject_request(
+        b"POST /truncated-mid-header HTTP/1.1\r\n"
+        b"Host: 127.0.0.1\r\n"
+        + EXPECTED_AUTH_HEADER
+        + b"Content-Length: 5",
+        "POST closed mid-header before blank line",
+        shutdown_write=True,
+    )
+
+
+def test_authorization_trailing_ows_stripped(h: Harness) -> None:
+    cases = (
+        (
+            "expected token with trailing space",
+            f"Authorization: Bearer {EXPECTED_TOKEN} \r\n".encode("ascii"),
+            f"Authorization: Bearer {EXPECTED_TOKEN}".encode("ascii"),
+            {"exact_upstream_token": True, "inbound_token_reused": False},
+        ),
+        (
+            "expected token with trailing tab",
+            f"Authorization: Bearer {EXPECTED_TOKEN}\t\r\n".encode("ascii"),
+            f"Authorization: Bearer {EXPECTED_TOKEN}".encode("ascii"),
+            {"exact_upstream_token": True, "inbound_token_reused": False},
+        ),
+        (
+            "forbidden token with lowercase name and trailing space/tab",
+            f"authorization: Bearer {FORBIDDEN_TOKEN} \t \r\n".encode("ascii"),
+            f"authorization: Bearer {FORBIDDEN_TOKEN}".encode("ascii"),
+            {"exact_upstream_token": False, "inbound_token_reused": True},
+        ),
+    )
+    for label, raw_auth, expected_fwd_line, expected_evidence in cases:
+        h.upstream.reset()
+        before = h.evidence()
+        status, _, body = parse_raw_response(
+            h.send(build_request(path="/auth-ows", auth=raw_auth))
+        )
+        assert status == 200, f"expected 200 for {label}, got {status}"
+        assert body == b"ok"
+        assert h.evidence()[len(before) :] == [expected_evidence], (
+            f"evidence mismatch for {label}: {h.evidence()[len(before):]!r}"
+        )
+        forwarded = h.upstream.snapshot_requests()
+        assert len(forwarded) == 1, f"expected 1 forwarded request for {label}"
+        auth_lines = [
+            line
+            for line in forwarded[0][0].split(b"\r\n")[1:]
+            if line.lower().startswith(b"authorization:")
+        ]
+        assert auth_lines == [expected_fwd_line], (
+            f"forwarded Authorization mismatch for {label}: {auth_lines!r}"
+        )
+
+
+def test_http09_rejected(h: Harness) -> None:
+    stderr_before = h.stderr_text()
+    h.reject_request(b"GET /http09\r\n", "HTTP/0.9 simple GET")
+    h.reject_request(b"POST /http09\r\n", "HTTP/0.9 simple POST")
+    h.reject_request(b"GET /http09-explicit HTTP/0.9\r\n\r\n", "explicit HTTP/0.9 GET")
+    stderr_after = h.stderr_text()
+    assert stderr_after == stderr_before, (
+        f"observer wrote stderr on HTTP/0.9 requests: {stderr_after!r}"
+    )
+    assert "Traceback" not in stderr_after and "AttributeError" not in stderr_after, (
+        f"observer logged traceback on HTTP/0.9 requests: {stderr_after!r}"
     )
 
 
@@ -532,6 +852,13 @@ def main() -> None:
         test_content_length_checks,
         test_huge_content_length,
         test_duplicate_authorization,
+        test_empty_header_name,
+        test_first_header_line_starts_with_space,
+        test_mid_block_from_line,
+        test_get_with_nonzero_content_length,
+        test_truncated_post_body,
+        test_authorization_trailing_ows_stripped,
+        test_http09_rejected,
         test_bad_names_and_control_chars,
         test_obs_text_header_relayed,
         test_normal_requests_and_sse,
@@ -542,41 +869,27 @@ def main() -> None:
             tmpdir = Path(tmpdir_str)
             evidence_path = tmpdir / "evidence.jsonl"
             stderr_path = tmpdir / "observer.stderr"
-            observer_port = reserve_loopback_port()
             env = os.environ.copy()
             env["EXPECTED_UPSTREAM_TOKEN"] = EXPECTED_TOKEN
             env["FORBIDDEN_INBOUND_TOKEN"] = FORBIDDEN_TOKEN
-            with stderr_path.open("wb") as stderr_file:
-                process = subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(OBSERVER),
-                        str(observer_port),
-                        str(upstream.port),
-                        str(evidence_path),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=stderr_file,
-                    env=env,
-                )
+            process, observer_port = start_observer(
+                upstream, evidence_path, stderr_path, env
+            )
             try:
-                wait_for_port(observer_port, process, stderr_path)
-                harness = Harness(observer_port, upstream, evidence_path)
+                harness = Harness(observer_port, upstream, evidence_path, stderr_path)
                 failures: list[str] = []
                 for test_fn in tests:
                     try:
                         test_fn(harness)
                     except AssertionError as exc:
                         failures.append(f"{test_fn.__name__}: {exc}")
+                stderr_text = harness.stderr_text()
+                if "Traceback" in stderr_text:
+                    failures.append(f"observer stderr contained traceback: {stderr_text}")
                 if failures:
                     raise AssertionError("\n".join(failures))
             finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+                stop_process(process)
     finally:
         upstream.close()
     print("upstream observer header validation regression passed")

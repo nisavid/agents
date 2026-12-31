@@ -40,6 +40,10 @@ class BareCRHeaderError(Exception):
     """Raised when a raw HTTP header line contains a CR outside its final CRLF."""
 
 
+class TruncatedHeaderError(Exception):
+    """Raised when an HTTP header block ends at EOF before its terminating blank line."""
+
+
 def line_has_bare_cr(line: bytes, limit: int | None = None) -> bool:
     if line.endswith(b"\r\n"):
         return b"\r" in line[:-2]
@@ -48,14 +52,35 @@ def line_has_bare_cr(line: bytes, limit: int | None = None) -> bool:
     return b"\r" in line
 
 
-class RejectBareCRFile:
-    """Wrap a binary stream to reject any bare CR in lines read via readline()."""
+def is_http09_request_line(raw_requestline: bytes) -> bool:
+    requestline = str(raw_requestline, "iso-8859-1").rstrip("\r\n")
+    words = requestline.split()
+    if len(words) == 2:
+        return True
+    if len(words) == 3 and words[2].startswith("HTTP/"):
+        version_parts = words[2].split("/", 1)[1].split(".")
+        if (
+            len(version_parts) == 2
+            and version_parts[0].isascii()
+            and version_parts[0].isdigit()
+            and version_parts[1].isascii()
+            and version_parts[1].isdigit()
+        ):
+            return set(version_parts[0]) == {"0"}
+    return False
 
-    def __init__(self, raw: Any) -> None:
+
+class RejectBareCRFile:
+    """Wrap a binary stream to reject bare CR (and optionally EOF) in readline()."""
+
+    def __init__(self, raw: Any, *, reject_eof: bool = False) -> None:
         self._raw = raw
+        self._reject_eof = reject_eof
 
     def readline(self, size: int | None = -1) -> bytes:
         line = self._raw.readline() if size is None else self._raw.readline(size)
+        if self._reject_eof and line == b"":
+            raise TruncatedHeaderError("unexpected EOF before end of HTTP headers")
         if line_has_bare_cr(line, size):
             raise BareCRHeaderError("bare CR in raw HTTP header line")
         return line
@@ -115,22 +140,32 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def parse_request(self) -> bool:
-        if line_has_bare_cr(self.raw_requestline):
+        if line_has_bare_cr(self.raw_requestline) or is_http09_request_line(
+            self.raw_requestline
+        ):
             self.command = ""
             self.requestline = ""
             self._send_rejection(400)
             return False
         raw_rfile = self.rfile
-        reader = RejectBareCRFile(raw_rfile)
+        reader = RejectBareCRFile(raw_rfile, reject_eof=True)
         self.rfile = reader
         try:
-            return super().parse_request()
-        except BareCRHeaderError:
+            parsed = super().parse_request()
+        except (BareCRHeaderError, TruncatedHeaderError):
             self._send_rejection(400)
             return False
         finally:
             if self.rfile is reader:
                 self.rfile = raw_rfile
+        if not parsed:
+            return False
+        if self.request_version == "HTTP/0.9" or not isinstance(
+            self.headers, email.message.Message
+        ):
+            self._send_rejection(400)
+            return False
+        return True
 
     def _validate_request_headers(self) -> int | None:
         if has_header_parse_defect(self.headers):
@@ -165,8 +200,25 @@ class Handler(BaseHTTPRequestHandler):
                     return None
         return 0 if content_length is None else content_length
 
+    def _read_request_body(self, length: int) -> bytes | None:
+        if length == 0:
+            return b""
+        chunks: list[bytes] = []
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib HTTP handler contract
-        if self._validate_request_headers() is None:
+        length = self._validate_request_headers()
+        if length is None:
+            return
+        if length != 0:
+            self._send_rejection(400)
             return
         self._forward(None)
 
@@ -174,10 +226,16 @@ class Handler(BaseHTTPRequestHandler):
         length = self._validate_request_headers()
         if length is None:
             return
-        self._forward(self.rfile.read(length))
+        body = self._read_request_body(length)
+        if body is None:
+            self._send_rejection(400)
+            return
+        self._forward(body)
 
     def _forward(self, body: bytes | None) -> None:
         authorization = self.headers.get("Authorization")
+        if authorization is not None:
+            authorization = authorization.rstrip(" \t")
         append_evidence(
             {
                 "exact_upstream_token": authorization == EXPECTED_UPSTREAM_AUTH,
@@ -185,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
             }
         )
         forwarded_headers = {
-            name: value
+            name: value.rstrip(" \t") if name.lower() == "authorization" else value
             for name, value in self.headers.items()
             if name.lower() not in {"connection", "host", "content-length"}
         }

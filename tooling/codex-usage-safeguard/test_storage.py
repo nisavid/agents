@@ -3,14 +3,15 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import signal
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import caller_capture
-from storage import (MAX_JSON_DEPTH, MAX_PRIVATE_BYTES, parse_strict_json,
-                     read_private, read_private_bytes, read_private_strict,
-                     save, unique_object)
+from storage import (MAX_JSON_DEPTH, MAX_JSON_INT_DIGITS, MAX_PRIVATE_BYTES,
+                     parse_strict_json, read_private, read_private_bytes,
+                     read_private_strict, save, unique_object)
 
 
 @contextmanager
@@ -55,6 +56,9 @@ class StrictReaderTests(unittest.TestCase):
         self.assertEqual(len(exact_cap.read_bytes()), 64)
         self.assertEqual(read_private_strict(exact_cap, max_bytes=64), {'a': 'x' * 56})
 
+        multi_chunk = self.write_private('multi-chunk.json', b'{"a":"' + b'x' * 150000 + b'"}')
+        self.assertEqual(read_private_strict(multi_chunk), {'a': 'x' * 150000})
+
     def test_oversized_file_is_rejected(self):
         oversized = self.write_private('too-big.json', b'{"pad":"' + b'x' * MAX_PRIVATE_BYTES + b'"}')
         self.assertGreater(oversized.stat().st_size, MAX_PRIVATE_BYTES)
@@ -91,6 +95,23 @@ class StrictReaderTests(unittest.TestCase):
                     path = self.write_private('overflow.json', body)
                     with self.assertRaisesRegex(ValueError, 'invalid_json_number'):
                         read_private_strict(path)
+
+    def test_huge_integer_literals_are_rejected_independent_of_interpreter_limit(self):
+        at_cap = '9' * MAX_JSON_INT_DIGITS
+        self.assertEqual(parse_strict_json(f'{{"pos": {at_cap}, "neg": -{at_cap}}}'),
+                         {'pos': int(at_cap), 'neg': -int(at_cap)})
+        previous = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(0)
+            for literal in ('9' * (MAX_JSON_INT_DIGITS + 1),
+                            '-' + '9' * (MAX_JSON_INT_DIGITS + 1),
+                            '9' * 5000):
+                with self.subTest(digits=len(literal.lstrip('-'))):
+                    path = self.write_private('huge-int.json', f'{{"value": {literal}}}')
+                    with self.assertRaisesRegex(ValueError, 'invalid_json_number'):
+                        read_private_strict(path)
+        finally:
+            sys.set_int_max_str_digits(previous)
 
     def test_duplicate_json_keys_are_rejected_and_parser_is_shared_with_capture(self):
         self.assertIs(caller_capture.unique_object, unique_object)

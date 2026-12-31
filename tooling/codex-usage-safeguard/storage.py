@@ -8,6 +8,7 @@ import tempfile
 
 MAX_PRIVATE_BYTES = 1024 * 1024
 MAX_JSON_DEPTH = 64
+MAX_JSON_INT_DIGITS = 64
 
 
 def private_directory(path, *, create=True):
@@ -29,6 +30,13 @@ def parse_finite_float(text):
     if not math.isfinite(value):
         raise ValueError('invalid_json_number')
     return value
+
+
+def parse_bounded_int(text):
+    digits = text[1:] if text.startswith('-') else text
+    if len(digits) > MAX_JSON_INT_DIGITS:
+        raise ValueError('invalid_json_number')
+    return int(text)
 
 
 def unique_object(pairs):
@@ -70,7 +78,8 @@ def parse_strict_json(raw):
     try:
         return json.loads(raw, object_pairs_hook=unique_object,
                           parse_constant=reject_json_constant,
-                          parse_float=parse_finite_float)
+                          parse_float=parse_finite_float,
+                          parse_int=parse_bounded_int)
     except RecursionError:
         raise ValueError('json_nesting_too_deep') from None
 
@@ -85,12 +94,17 @@ def read_private_bytes(path, *, max_bytes=MAX_PRIVATE_BYTES):
             raise ValueError('private_owned_file_required')
         if info.st_size > max_bytes:
             raise ValueError('private_file_too_large')
-        stream = os.fdopen(fd, 'rb')
-    except Exception:
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
         os.close(fd)
-        raise
-    with stream:
-        raw = stream.read(max_bytes + 1)
+    raw = b''.join(chunks)
     if len(raw) > max_bytes:
         raise ValueError('private_file_too_large')
     return raw
@@ -117,16 +131,23 @@ def read_private(path, default=None):
         raise ValueError('json_nesting_too_deep') from None
 
 
-def save(path, value):
+def save_bytes(path, data):
     path = Path(path)
     fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '-', dir=path.parent)
     try:
-        with os.fdopen(fd, 'w') as stream:
-            json.dump(value, stream, indent=2)
-            stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, path)
         directory = os.open(path.parent, os.O_DIRECTORY)
-        try: os.fsync(directory)
-        finally: os.close(directory)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def save(path, value):
+    save_bytes(path, (json.dumps(value, indent=2) + '\n').encode('utf-8'))

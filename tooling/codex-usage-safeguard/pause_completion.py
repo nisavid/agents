@@ -8,8 +8,9 @@ from pathlib import Path
 import re
 import stat
 
-from storage import (parse_strict_json, private_directory, read_private,
-                     read_private_bytes, read_private_strict, save)
+from storage import (MAX_PRIVATE_BYTES, parse_strict_json, private_directory,
+                     read_private, read_private_bytes, read_private_strict,
+                     save, save_bytes)
 
 
 def require(condition, reason):
@@ -120,8 +121,12 @@ def bind(record, config, directory, name):
         require(record['identityGeneration'] is None and record['accountId'] == pinned['accountId'], 'completion_pinned_identity_mismatch')
 
 
+def serialize(record):
+    return (json.dumps(record, indent=2) + '\n').encode('utf-8')
+
+
 def digest(record):
-    return hashlib.sha256((json.dumps(record, indent=2) + '\n').encode()).hexdigest()
+    return hashlib.sha256(serialize(record)).hexdigest()
 
 
 def record_completion(record, config, directory, name):
@@ -135,12 +140,14 @@ def record_completion(record, config, directory, name):
         fcntl.flock(fd, fcntl.LOCK_EX)
         result = validate(record)
         bind(record, config, directory, name)
+        payload = serialize(record)
+        require(len(payload) <= MAX_PRIVATE_BYTES, 'completion_record_too_large')
         latest = directory / f'pause-completion-{name}.json'
         pointer = read_pointer(latest)
         if pointer is not None:
             validate_pointer(pointer)
         archive = private_directory(directory / 'pause-completions')
-        fingerprint = digest(record)
+        fingerprint = hashlib.sha256(payload).hexdigest()
         path = archive / f'{fingerprint}.json'
         if pointer:
             previous = read_archive(archive, pointer['sha256'])
@@ -151,7 +158,7 @@ def record_completion(record, config, directory, name):
         if path.exists():
             require(read_archive(archive, fingerprint) == record, 'completion_archive_mismatch')
         else:
-            save(path, record)
+            save_bytes(path, payload)
         save(latest, {'schemaVersion': 1, 'sha256': fingerprint})
         return {'status': result, 'sha256': fingerprint, 'evidenceAuthority': 'local_writer_observation'}
     finally:

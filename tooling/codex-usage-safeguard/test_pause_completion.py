@@ -542,6 +542,7 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(health['accounts']['main']['protectiveStop']['status'], 'unconfirmed')
 
     def test_strict_reader_rejects_oversized_nan_duplicate_and_nested_completion_files(self):
+        import copy
         import hashlib
         from status import status
         from storage import MAX_PRIVATE_BYTES
@@ -551,21 +552,25 @@ class CompletionTests(unittest.TestCase):
         archive_directory = self.root / 'pause-completions'
         valid_archive = json.loads(valid_pointer)['sha256']
         record_json = json.dumps(self.record)
-        hostile_records = {
-            'oversized': (record_json[:-1] + ',"pad":"' + 'x' * MAX_PRIVATE_BYTES + '"}').encode('utf-8'),
-            'nan': record_json.replace('"observedAt": 20', '"observedAt": NaN').encode('utf-8'),
-            'infinity': record_json.replace('"observedAt": 20', '"observedAt": Infinity').encode('utf-8'),
-            'duplicate_key': record_json.replace('"observedAt": 20', '"observedAt": 10, "observedAt": 20').encode('utf-8'),
-            'deeply_nested': (b'[' * 60000 + b'0' + b']' * 60000),
-        }
-        hostile_pointers = {
-            'oversized': (f'{{"schemaVersion":1,"sha256":"{valid_archive}","pad":"'
-                          + 'x' * MAX_PRIVATE_BYTES + '"}').encode('utf-8'),
-            'nan': f'{{"schemaVersion":1,"sha256":"{valid_archive}","extra":NaN}}'.encode('utf-8'),
-            'duplicate_key': f'{{"schemaVersion":1,"sha256":"{"0" * 64}","sha256":"{valid_archive}"}}'.encode('utf-8'),
-            'deeply_nested': (b'[' * 60000 + b'0' + b']' * 60000),
-        }
-        for case, payload in hostile_records.items():
+        oversized_record = copy.deepcopy(self.record)
+        oversized_record['inventory']['evidenceReferences'] = ['x' * MAX_PRIVATE_BYTES]
+        hostile_records = [
+            ('oversized', json.dumps(oversized_record).encode('utf-8'), 'private_file_too_large'),
+            ('nan', record_json.replace('"observedAt": 20', '"observedAt": NaN').encode('utf-8'), 'invalid_json_constant'),
+            ('infinity', record_json.replace('"observedAt": 20', '"observedAt": Infinity').encode('utf-8'), 'invalid_json_constant'),
+            ('float_overflow', record_json.replace('"observedAt": 20', '"observedAt": 1e999').encode('utf-8'), 'invalid_json_number'),
+            ('duplicate_key', record_json.replace('"observedAt": 20', '"observedAt": 10, "observedAt": 20').encode('utf-8'), 'duplicate_json_key'),
+            ('deeply_nested', (b'[' * 60000 + b'0' + b']' * 60000), 'json_nesting_too_deep'),
+        ]
+        hostile_pointers = [
+            ('oversized', valid_pointer + b' ' * MAX_PRIVATE_BYTES, 'private_file_too_large'),
+            ('nan', f'{{"schemaVersion":NaN,"sha256":"{valid_archive}"}}'.encode('utf-8'), 'invalid_json_constant'),
+            ('infinity', f'{{"schemaVersion":Infinity,"sha256":"{valid_archive}"}}'.encode('utf-8'), 'invalid_json_constant'),
+            ('float_overflow', f'{{"schemaVersion":1e999,"sha256":"{valid_archive}"}}'.encode('utf-8'), 'invalid_json_number'),
+            ('duplicate_key', f'{{"schemaVersion":1,"sha256":"{"0" * 64}","sha256":"{valid_archive}"}}'.encode('utf-8'), 'duplicate_json_key'),
+            ('deeply_nested', (b'[' * 60000 + b'0' + b']' * 60000), 'json_nesting_too_deep'),
+        ]
+        for case, payload, expected_reason in hostile_records:
             with self.subTest(target='record_cli', case=case):
                 input_path = self.root / 'hostile-input.json'
                 input_path.write_bytes(payload)
@@ -576,6 +581,7 @@ class CompletionTests(unittest.TestCase):
                     '--account', 'main', '--record', str(input_path)],
                     text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 2, (case, result.stderr))
+                self.assertIn(expected_reason, result.stderr)
             with self.subTest(target='archive', case=case):
                 digest = hashlib.sha256(payload).hexdigest()
                 archived = archive_directory / (digest + '.json')
@@ -583,19 +589,54 @@ class CompletionTests(unittest.TestCase):
                 archived.chmod(0o600)
                 save(pointer_path, {'schemaVersion': 1, 'sha256': digest})
                 self.assertEqual(
-                    status(self.config_path, self.root)['episodes']['main']['protectiveStop']['status'],
-                    'unconfirmed')
+                    status(self.config_path, self.root)['episodes']['main']['protectiveStop'],
+                    {'status': 'unconfirmed', 'reason': expected_reason})
                 archived.unlink()
-        for case, payload in hostile_pointers.items():
+        for case, payload, expected_reason in hostile_pointers:
             with self.subTest(target='pointer', case=case):
                 pointer_path.write_bytes(payload)
                 pointer_path.chmod(0o600)
                 self.assertEqual(
-                    status(self.config_path, self.root)['episodes']['main']['protectiveStop']['status'],
-                    'unconfirmed')
+                    status(self.config_path, self.root)['episodes']['main']['protectiveStop'],
+                    {'status': 'unconfirmed', 'reason': expected_reason})
         pointer_path.write_bytes(valid_pointer)
         pointer_path.chmod(0o600)
         self.assertEqual(status(self.config_path, self.root)['episodes']['main']['protectiveStop']['status'], 'stopped')
+
+    def test_recorder_rejects_compact_record_that_expands_past_archive_limit(self):
+        import copy
+        from status import status
+        from storage import MAX_PRIVATE_BYTES
+        self.assertEqual(self.produce().returncode, 0)
+        retained = self.retained_bytes()
+
+        expanding = copy.deepcopy(self.record)
+        expanding['observedAt'] = 21
+        # Compact UTF-8 is ~400 KiB (< 1 MiB); indented ASCII serialization expands past 1 MiB.
+        expanding['inventory']['evidenceReferences'] = ['\u00e9' * 200000]
+        compact_bytes = json.dumps(expanding, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        self.assertLess(len(compact_bytes), MAX_PRIVATE_BYTES)
+        self.assertGreater(len((json.dumps(expanding, indent=2) + '\n').encode('utf-8')), MAX_PRIVATE_BYTES)
+
+        input_path = self.root / 'expanding-input.json'
+        input_path.write_bytes(compact_bytes)
+        input_path.chmod(0o600)
+        result = subprocess.run([
+            sys.executable, '-B', str(PACKAGE / 'record_pause_completion.py'),
+            '--config', str(self.config_path), '--state-dir', str(self.root),
+            '--account', 'main', '--record', str(input_path)],
+            text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('completion_record_too_large', result.stderr)
+        self.assertEqual(self.retained_bytes(), retained)
+        self.assertEqual(status(self.config_path, self.root)['episodes']['main']['protectiveStop']['status'], 'stopped')
+
+        followup = copy.deepcopy(self.record)
+        followup['observedAt'] = 22
+        followup['roots'][0].update(status='unknown', workersComplete=False)
+        ok = self.produce(followup)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(status(self.config_path, self.root)['episodes']['main']['protectiveStop']['status'], 'unknown')
 
     def test_tampered_archive_rejects_digest_mismatch_before_json_parsing(self):
         from pause_completion import read_archive
@@ -650,9 +691,14 @@ class CompletionTests(unittest.TestCase):
         self.assertFalse(pauses[1].get('invalidated'))
         self.assertNotEqual(pauses[0]['id'], pauses[1]['id'])
 
-        # Real on-disk read: earlier record for the invalidated pause is unconfirmed.
-        stop = status(self.config_path, self.root)['episodes']['daybreak']['protectiveStop']
-        self.assertEqual(stop['status'], 'unconfirmed')
+        # Real on-disk read: earlier record for the invalidated pause is unconfirmed,
+        # and stale health.json under observer cannot keep showing the earlier pause as stopped.
+        save(self.root / 'health.json', {'observedAt': 'fixture', 'accounts': {
+            'daybreak': {'status': 'healthy', 'protectiveStop': copy.deepcopy(first_stop)}}})
+        snapshot = status(self.config_path, self.root)
+        self.assertEqual(snapshot['episodes']['daybreak']['protectiveStop']['status'], 'unconfirmed')
+        self.assertEqual(snapshot['observer']['accounts']['daybreak']['protectiveStop'],
+                         {'status': 'unconfirmed', 'reason': 'completion_event_changed'})
 
         # Snapshot drift in status.py: even if completion_status returns the earlier pause's
         # confirmed record under the same episode id, status.py rejects it by pause event id.
@@ -677,3 +723,74 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(second_stop['status'], 'stopped')
         self.assertEqual(second_stop['episodeId'], episode_id)
         self.assertEqual(second_stop['eventId'], pauses[1]['id'])
+        save(self.root / 'health.json', {'observedAt': 'fixture', 'accounts': {
+            'daybreak': {'status': 'healthy', 'protectiveStop': copy.deepcopy(second_stop)}}})
+        self.assertEqual(
+            status(self.config_path, self.root)['observer']['accounts']['daybreak']['protectiveStop'],
+            second_stop)
+
+    def test_status_reconciles_cached_observer_stop_against_live_validation_and_non_dict(self):
+        import copy
+        from status import status
+        self.assertEqual(self.produce().returncode, 0)
+        cached_stopped = status(self.config_path, self.root)['episodes']['main']['protectiveStop']
+        self.assertEqual(cached_stopped['status'], 'stopped')
+
+        # Non-dict cached observer protectiveStop fails closed instead of echoing raw values.
+        save(self.root / 'health.json', {'observedAt': 'fixture', 'accounts': {
+            'main': {'status': 'healthy', 'protectiveStop': 'stopped'}}})
+        self.assertEqual(
+            status(self.config_path, self.root)['observer']['accounts']['main']['protectiveStop'],
+            {'status': 'unconfirmed', 'reason': 'invalid_completion_status'})
+
+        # An existing unconfirmed observer entry is preserved verbatim.
+        unconfirmed = {'status': 'unconfirmed', 'reason': 'no_completion_record'}
+        save(self.root / 'health.json', {'observedAt': 'fixture', 'accounts': {
+            'main': {'status': 'healthy', 'protectiveStop': copy.deepcopy(unconfirmed)}}})
+        self.assertEqual(
+            status(self.config_path, self.root)['observer']['accounts']['main']['protectiveStop'],
+            unconfirmed)
+
+        # Matching valid cached observer entry is preserved.
+        save(self.root / 'health.json', {'observedAt': 'fixture', 'accounts': {
+            'main': {'status': 'healthy', 'protectiveStop': copy.deepcopy(cached_stopped)}}})
+        self.assertEqual(
+            status(self.config_path, self.root)['observer']['accounts']['main']['protectiveStop'],
+            cached_stopped)
+
+        # Tampered archive invalidates cached observer 'stopped' for the same (episodeId, eventId).
+        archive = self.root / 'pause-completions' / (cached_stopped['sha256'] + '.json')
+        original_archive = archive.read_bytes()
+        archive.write_bytes(b'{"tampered": true}')
+        archive.chmod(0o600)
+        snapshot = status(self.config_path, self.root)
+        self.assertEqual(snapshot['episodes']['main']['protectiveStop'],
+                         {'status': 'unconfirmed', 'reason': 'completion_digest_mismatch'})
+        self.assertEqual(snapshot['observer']['accounts']['main']['protectiveStop'],
+                         {'status': 'unconfirmed', 'reason': 'completion_digest_mismatch'})
+        archive.write_bytes(original_archive)
+        archive.chmod(0o600)
+
+        # Rotating main-selection.json generation invalidates cached observer 'stopped'.
+        selection_path = self.root / 'main-selection.json'
+        original_selection = selection_path.read_bytes()
+        rotated = json.loads(original_selection)
+        rotated['generation'] = 'generation-b'
+        save(selection_path, rotated)
+        snapshot = status(self.config_path, self.root)
+        self.assertEqual(snapshot['episodes']['main']['protectiveStop'],
+                         {'status': 'unconfirmed', 'reason': 'completion_generation_mismatch'})
+        self.assertEqual(snapshot['observer']['accounts']['main']['protectiveStop'],
+                         {'status': 'unconfirmed', 'reason': 'completion_generation_mismatch'})
+        selection_path.write_bytes(original_selection)
+        selection_path.chmod(0o600)
+
+        # A newer 'unknown' observation under the same (episodeId, eventId) supersedes cached 'stopped'.
+        newer = copy.deepcopy(self.record)
+        newer['observedAt'] = 25
+        newer['roots'][0].update(status='unknown', workersComplete=False)
+        self.assertEqual(self.produce(newer).returncode, 0)
+        snapshot = status(self.config_path, self.root)
+        self.assertEqual(snapshot['episodes']['main']['protectiveStop']['status'], 'unknown')
+        self.assertEqual(snapshot['observer']['accounts']['main']['protectiveStop'],
+                         {'status': 'unconfirmed', 'reason': 'completion_record_superseded'})

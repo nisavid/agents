@@ -3,7 +3,7 @@ import hashlib
 import json
 
 from native_bridge import NativeBridge, NativeBridgeError
-from storage import parse_strict_json, read_private_bytes, unique_object
+from storage import read_private_bytes, unique_object
 from transport import socket_identity
 
 
@@ -61,9 +61,9 @@ def capture_settings(receipt_path, node_binary, native_bridge_script):
     settings = {'receipt': None, 'nodeBinary': node_binary, 'nativeBridgeScript': native_bridge_script}
     try:
         raw = read_private_bytes(receipt_path, max_bytes=65536)
-        settings['receipt'] = parse_strict_json(raw)
+        settings['receipt'] = json.loads(raw, object_pairs_hook=unique_object)
         settings['receiptSha256'] = hashlib.sha256(raw).hexdigest()
-    except (OSError, ValueError):
+    except (OSError, ValueError, UnicodeError, RecursionError):
         pass
     return settings
 

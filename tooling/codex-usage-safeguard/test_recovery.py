@@ -380,8 +380,9 @@ class UnsentFallbackPauseTests(TransportFixture):
         old = {k: self.pinned[k] for k in ('email', 'accountId')}
         new = {'email': 'new-daybreak@example.test', 'accountId': 'new-daybreak'}
         fresh = self.saved()
-        for ledger in ('no pause raised', 'pause unsent'):
-            with self.subTest(ledger=ledger):
+        for ledger, new in (('no pause raised', new), ('pause unsent', new),
+                            ('pause unsent', {**old, 'email': new['email']})):
+            with self.subTest(ledger=ledger, new=new):
                 self.pin_daybreak_to(**old); save(self.root / 'daybreak.json', fresh)
                 if ledger == 'pause unsent': self.polls((self.BOTH_DOWN, None))
                 before = self.saved()

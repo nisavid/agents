@@ -257,9 +257,10 @@ A send with an unknown outcome on a failed read does not close the connections, 
 the other name's pause can still go out in the same poll. A recipient's connection
 whose bridge process has exited, or whose pipe is broken, is not used again. That
 recipient counts as unavailable, so a pause not yet attempted stays unsent without a
-receipt, and the next poll tries to open a new connection. If that fails, the same
-route is not tried again for at least five minutes, and sometimes nearly ten; a newly
-published route is tried in the next poll. The other recipient's connection stays.
+receipt, and the next poll tries to open a new connection. If that fails, the running observer does not try the same
+route again for at least five minutes, and sometimes for a little over ten; a
+newly published route is tried in the next poll. Restarting the observer can end
+that wait sooner. The other recipient's connection stays.
 After a successful read, an unknown outcome still closes both connections until the
 next poll.
 

@@ -316,6 +316,11 @@ pin whose account ID matches `accountId` in `daybreak.json`, and restart the obs
 Delivery then needs a new activation. Do not delete or move the ledger; it holds
 receipts.
 
+Changing only the pinned email counts as a pin change too. Successful readings go on
+using the earlier episode, but a failed read ignores its ledger, so no pause is
+raised or sent then, and `status` does not show `state_account_mismatch`. Restore
+the earlier email in the same way.
+
 ## Confirm a reset and release a hold
 
 The standing monitor request is not per-use reset confirmation. Ask once in the

@@ -229,18 +229,27 @@ is retried on each later failed-read poll while all of these hold:
 
 An unreadable reading sends nothing in its own poll and does not change which
 reading was the last readable one. After a restored reading the pause is not
-retried unless a later reading is exhausted again. For main, both rules include
-readings taken while Daybreak covers the same account. The last readable value is
+retried unless a later reading is exhausted again. The last readable value is
 saved with the account state and survives restart. A ledger last updated by a
 release that does not save it uses `lastSample` if that value is readable, and
 otherwise sends nothing.
+
+Each ledger, main's or Daybreak's, records only the observer's readings taken under
+its own name, with one exception: when both are the same account and Daybreak's own
+read fails, Daybreak's ledger records main's reading. The retry knows only what that
+ledger recorded. So an unsent pause can still be sent after the allowance was
+restored, if only the other name's reading or only the activation preflight showed
+it. That can happen with or without a pin change. Releases without the failed-read
+retry do not record main's readings in main's ledger while Daybreak covers the
+account.
 
 The parent notification keeps the existing confirmation coalescing. The fallback
 admits no separate send for other pending events, and an episode with no
 `reset_confirmation_required` event waits for a successful exhausted reading. The
 account identity check before each send still applies. Saved state from another
-account, such as one pinned earlier, neither raises nor sends a pause. When main
-and Daybreak are the same account, only Daybreak's episode is used.
+account neither raises nor sends a pause; for an account pinned earlier, that holds
+only while the pin differs. When main and Daybreak are the same account, only
+Daybreak's episode is used.
 
 A send with an unknown outcome closes the connections, so the other account's
 pause waits unsent for the next poll.

@@ -207,9 +207,13 @@ original reconciliation requirement, even if another destination later works.
 `status` reports persistent delivery mode, observation freshness and per-recipient
 availability separately. After a failed read, `fallbackDelivery: submitted` means the
 pause was sent to the Foreman, not that work stopped; on `unconfirmed`, do not assume
-the Foreman has it. If it is absent in maintenance, a pause may still be unsent. See
-[SPEC.md](SPEC.md#delivery-after-a-failed-read). A healthy systemd process alone is
-not acceptance.
+the Foreman has it. An absent value, in active delivery or in maintenance, does not
+show that the Foreman has the pause: it may be unsent or have an uncertain receipt.
+Check the Foreman's receipt in `status`, at
+`episodes.<account>.deliveries.foreman_pause_required.foreman`. If
+`foreman_pause_required` is listed without a `foreman` receipt, the pause is unsent.
+See [SPEC.md](SPEC.md#delivery-after-a-failed-read). A healthy systemd process alone
+is not acceptance.
 
 Failed checks keep bounded `lastFailures` in each recipient's health: category,
 stage, numeric RPC code and recipient role when available. Raw error text and
@@ -297,9 +301,19 @@ pending episodes and uncertain receipts before activation; do not rewind or
 replay them. A current observer reading with restored or unknown core allowance
 blocks new sends from an old pending episode while preserving its receipts and
 any separate hold. A successful preflight does not replace the next observer
-poll's evidence. Configuration edits require a new activation decision/preflight.
+poll's evidence. The preflight's reading is not recorded, so if the first quota read
+after activation fails, a pause from before may still be sent. Configuration edits
+require a new activation decision/preflight.
 A route renewal alone never clears maintenance. This helper does not release
 Foreman holds or redeem quota resets.
+
+Changing the pinned Daybreak account is not supported yet. The old account's
+`daybreak.json` stays in place, so every reading of the new account ID is rejected
+with `state_account_mismatch` and no pause is raised for it. If the new account is
+also main's account, main is not checked either. If `status` shows that reason, treat
+the account as unprotected: record maintenance, restore the pin whose account ID
+matches `accountId` in `daybreak.json`, and restart the observer. Delivery then needs
+a new activation. Do not delete or move the ledger; it holds receipts.
 
 ## Confirm a reset and release a hold
 

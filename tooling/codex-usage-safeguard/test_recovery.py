@@ -174,6 +174,7 @@ class UnsentFallbackPauseTests(TransportFixture):
     """Failed-read polls after a confirmed exhaustion, through the production loop and transport."""
     UP = 'valid'
     FOREMAN_DOWN = {'fixture-foreman': 'deny'}
+    BOTH_DOWN = 'deny'
     REASON = 'observation_failed_during_confirmed_exhaustion'
 
     def setUp(self):
@@ -217,7 +218,9 @@ class UnsentFallbackPauseTests(TransportFixture):
         def end_poll(_):
             health = json.loads((self.root / 'health.json').read_text())
             # Every silent poll below is a decision, not an unreachable Foreman.
-            self.assertEqual(health['transport'], 'verified' if self.registry[self.pipe] == self.UP else 'partial')
+            mode = self.registry[self.pipe]
+            self.assertEqual(health['transport'], 'verified' if mode == self.UP else
+                             'unavailable' if mode == self.BOTH_DOWN else 'partial')
             events = self.saved()['episode']['events']
             results.append({'sent': [call[2] for call in self.calls[current[1]:] if call[1] == 'send'],
                             'health': health['accounts']['daybreak'],
@@ -233,6 +236,9 @@ class UnsentFallbackPauseTests(TransportFixture):
              patch('controller.time.sleep', side_effect=end_poll), patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(PollsComplete): run(self.config, self.root)
         return results
+
+    def receipts(self, poll):
+        return {event['id']: event['deliveries'] for event in poll['events'] if event.get('deliveries')}
 
     def assert_backlog_pending(self, poll):
         confirmation = poll['events'][1]
@@ -252,6 +258,19 @@ class UnsentFallbackPauseTests(TransportFixture):
         self.assertEqual(second['pause']['deliveries']['parent'], first['pause']['deliveries']['parent'])
         self.assertEqual(third['sent'], [])
         self.assertEqual(third['events'], second['events'])
+
+    def test_pause_unsent_to_both_reaches_each_once_after_a_full_outage(self):
+        first, second, third = self.polls((self.BOTH_DOWN, None), (self.UP, None), (self.UP, None))
+        self.assertEqual(first['sent'], [])
+        self.assertIsNotNone(first['pause'])
+        self.assertEqual(self.receipts(first), {})
+        for poll in (first, second, third):
+            self.assertEqual(poll['health']['observationStatus'], 'unavailable')
+            self.assert_backlog_pending(poll)
+        self.assertCountEqual(second['sent'], ['fixture-foreman', 'fixture-parent'])
+        self.assertEqual({key: d['status'] for key, d in second['pause']['deliveries'].items()},
+                         {'foreman': 'submitted', 'parent': 'submitted'})
+        self.assertEqual(third['sent'], [])
 
     def test_failed_read_poll_never_retries_unknown_foreman_outcome(self):
         send = FixtureBridge.send
@@ -300,8 +319,11 @@ class UnsentFallbackPauseTests(TransportFixture):
         for poll in self.polls((self.UP, None), (self.UP, None)):
             self.assertEqual(poll['sent'], [])
             self.assertEqual(poll['events'], state['episode']['events'])
+            # Dispatch silently ignores a closed episode, so a wrong selection shows only here.
+            self.assertNotIn('fallbackDelivery', poll['health'])
 
     def test_failed_read_poll_does_not_send_an_invalidated_unsent_pause(self):
+        # Guards dispatch's own invalidation check, which holds whatever the retry selects.
         self.polls((self.FOREMAN_DOWN, None))
         state = self.saved(); pause = state['episode']['events'][-1]
         pause['invalidated'] = {'reason': 'fixture_condition_ended', 'at': 30}
@@ -322,7 +344,26 @@ class UnsentFallbackPauseTests(TransportFixture):
         self.assertEqual(restored['sent'], [])
         self.assertEqual(failed_again['health']['observationStatus'], 'unavailable')
         self.assertEqual(failed_again['sent'], [])
-        self.assertEqual(failed_again['events'], first['events'])
+        # Receipts, not whole events: the restored reading may also invalidate the pause.
+        self.assertEqual(self.receipts(failed_again), self.receipts(first))
+
+    def test_unreadable_quota_after_restored_allowance_does_not_revive_unsent_pause(self):
+        first, *later = self.polls((self.FOREMAN_DOWN, None), (self.UP, self.reading(50)),
+                                   (self.UP, self.reading(None)), (self.UP, None))
+        self.assertEqual(set(first['pause']['deliveries']), {'parent'})
+        self.assertEqual([poll['health']['observationStatus'] for poll in later],
+                         ['healthy', 'healthy', 'unavailable'])
+        for poll in later:
+            self.assertEqual(poll['sent'], [])
+            self.assertEqual(self.receipts(poll), self.receipts(first))
+
+    def test_quota_used_up_again_after_restoration_tells_recovered_foreman_once(self):
+        polls = self.polls((self.FOREMAN_DOWN, None), (self.UP, self.reading(50)),
+                           (self.FOREMAN_DOWN, self.reading(100)), (self.UP, None), (self.UP, None))
+        self.assertEqual([poll['health']['observationStatus'] for poll in polls],
+                         ['unavailable', 'healthy', 'healthy', 'unavailable', 'unavailable'])
+        # The pause may be the original or a new one; the parent's messages are not under test.
+        self.assertEqual([poll['sent'].count('fixture-foreman') for poll in polls], [0, 0, 0, 1, 0])
 
     def test_fallback_delivery_reports_submitted_pause_when_unrelated_backlog_is_skipped(self):
         poll, = self.polls((self.UP, None))

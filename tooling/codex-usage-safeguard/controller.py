@@ -13,7 +13,8 @@ import subprocess
 import time
 import uuid
 
-from safeguard import advance, settle, observation_failed, decimal, invalidate_daybreak_pauses, exhausted
+from safeguard import (advance, settle, observation_failed, pause_due_after_failed_read, decimal,
+                       invalidate_daybreak_pauses, exhausted)
 from transport import Transport, publish_candidate
 from activation import delivery_status, decision_lock
 from storage import save
@@ -196,8 +197,7 @@ def dispatch(state, account, config, bridge, path, *, current_observation=None,
                     continue
             with delivery_lock() if delivery_lock is not None else nullcontext():
                 fallback_pause = (event['id'] in fallback_event_ids and
-                                  event['kind'] == 'foreman_pause_required' and
-                                  event.get('reason') == 'observation_failed_during_confirmed_exhaustion')
+                                  event['kind'] == 'foreman_pause_required')
                 if not exhausted(current_observation or {}) and not fallback_pause:
                     failures.append('current_zero_required_before_delivery')
                     continue
@@ -377,16 +377,26 @@ def run(config, state_dir, *, once=False, observe_only=False):
                                     retained, new_events = observation_failed(retained, config['policy'])
                                     if new_events:
                                         save(path, retained)
+                                    pause = (new_events[0] if new_events else
+                                             pause_due_after_failed_read(retained, config['policy']))
+                                    if pause:
                                         # Reuse this poll's recipient checks so a slow
                                         # quota failure cannot reset its route budget.
                                         if bridge is None:
                                             raise RuntimeError('native_transport_unavailable')
-                                        dispatch(retained, account, config, bridge, path,
-                                                 fallback_event_ids={e['id'] for e in new_events},
-                                                 delivery_guard=lambda: delivery_status(config, state_dir)['mode'] == 'active',
-                                                 delivery_lock=lambda: decision_lock(state_dir))
+                                        try:
+                                            dispatch(retained, account, config, bridge, path,
+                                                     fallback_event_ids={pause['id']},
+                                                     delivery_guard=lambda: delivery_status(config, state_dir)['mode'] == 'active',
+                                                     delivery_lock=lambda: decision_lock(state_dir))
+                                        finally:
+                                            # Dispatch also raises for skipped backlog and for the
+                                            # parent; the Foreman's receipt says who has the pause.
+                                            receipt = pause.get('deliveries', {}).get('foreman', {})
+                                            health['accounts'][name]['fallbackDelivery'] = (
+                                                'submitted' if receipt.get('status') == 'submitted' else 'unconfirmed')
                                 except Exception:
-                                    health['accounts'][name]['fallbackDelivery'] = 'unconfirmed'
+                                    health['accounts'][name].setdefault('fallbackDelivery', 'unconfirmed')
                 for name, account_health in health['accounts'].items():
                     account_health['protectiveStop'] = completion_status(config, state_dir, name)
                 save(state_dir / 'health.json', health)

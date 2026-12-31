@@ -103,6 +103,9 @@ receipts, and sends no message or quota action. Caller adoption and approval-inb
 transfer require explicit decisions. Retain submitted and uncertain receipts
 with their original targets; uncertainty blocks automatic retry across recipient
 changes and restart. Known-unsent active events need an explicit transfer decision.
+Once delivery is active, the next qualifying poll sends them, so a decision not to
+transfer is kept only by leaving delivery in maintenance, which withholds every
+other delivery too.
 Archived episodes are not backfilled. Changing caller invalidates caller-bound
 routes; changing configuration invalidates activation. Strict fresh preflight
 still requires both exact recipients before delivery can activate.
@@ -157,8 +160,10 @@ to the existing genuine owner and adapter. Each destination has an independent
 connection: exact Foreman ID and title `Codex Foreman`, or exact parent ID,
 must pass before that recipient can receive a message. An unavailable parent
 cannot block a verified Foreman, and an unavailable Foreman cannot prevent the
-parent being informed. Known-unavailable recipients acquire no send intent;
-uncertain actual sends still require reconciliation and are never retried.
+parent being informed. Known-unavailable recipients acquire no send intent. A
+later poll sends to them after a successful exhausted reading; after a failed read
+it sends only a pause that meets the [failed-read rule](#delivery-after-a-failed-read).
+Uncertain actual sends still require reconciliation and are never retried.
 
 Multiple companions coalesce the same socket generation; a CLI without an
 inherited route publishes nothing. Destination edits do not grant access or
@@ -183,8 +188,9 @@ model turn, reset, resume or repeated pause send.
 `activation.json` outside the release controls delivery. Missing, malformed,
 explicitly held or configuration-mismatched activation means maintenance:
 quota observation continues under the same singleton locks, but native
-connection and delivery are inhibited. Restart, reboot, MCP route publication
-and successful quota reads cannot activate delivery.
+connection and delivery are inhibited. Delivery stops at once, because every send
+re-checks the record; native connection stops from the next poll. Restart, reboot,
+MCP route publication and successful quota reads cannot activate delivery.
 
 The operator records maintenance before an intentional service stop or a
 withheld activation. Activation requires an explicit verified decision
@@ -196,23 +202,51 @@ an older activation preflight cannot overwrite a newer decision. It rechecks
 maintenance before every new intent. Ordinary new delivery attempts also require
 a successful reading from the current observer poll with a finite exhausted core
 window. Retained `lastSample` and earlier preflight readings do not qualify.
-During an existing reset-confirmation wait, the separately approved
-observation-failure fallback admits only its newly generated pause and that
-pause's parent status notification, including the existing confirmation
-coalescing. It cannot admit separate sends for unrelated pending events.
+The only exception is [delivery after a failed read](#delivery-after-a-failed-read).
 A current observer reading with restored or unknown allowance blocks unsent old
 events without releasing holds or changing receipts.
 A send already in flight may finish before the maintenance command returns; stopping work remains the Foreman's job.
 
+## Delivery after a failed read
+
+The separately approved observation-failure fallback applies only in an active
+episode with a `reset_confirmation_required` event. If the episode has no valid
+pause when a read fails, the fallback raises one and sends it in that poll,
+whatever the last readable quota value was. An unsent pause, whatever its reason,
+is retried on each later failed-read poll while all of these hold:
+
+- The episode is active and the pause is not invalidated.
+- `pauseWhenUnmetered` is on, with its recorded approval.
+- The episode has a `reset_confirmation_required` event.
+- The last reading in the episode whose quota value could be read was exhausted.
+- That recipient was never attempted. The Foreman's pause and the parent's status
+  notification are judged separately; an `attempting` or `outcome_unknown` receipt
+  still requires reconciliation.
+
+An unreadable reading sends nothing in its own poll and does not change which
+reading was the last readable one. After a restored reading the pause is not
+retried unless a later reading is exhausted again. The last readable value is
+saved with the account state and survives restart. A ledger last updated by a
+release that does not save it uses `lastSample` if that value is readable, and
+otherwise sends nothing.
+
+The parent notification keeps the existing confirmation coalescing. The fallback
+admits no separate send for other pending events, and an episode with no
+`reset_confirmation_required` event waits for a successful exhausted reading. The
+account identity check before each send still applies.
+
+When a failed-read poll has a pause to deliver, that account's `fallbackDelivery`
+health is `submitted` if the Foreman's receipt is submitted, even when the parent
+or unrelated events remain unsent. Otherwise it is `unconfirmed`.
 
 ## Acceptance and installation
 
 Tests use fixture accounts, subprocesses, and sockets. No real reset or pause is
 an acceptance test. Required evidence covers quota/account boundaries, durable
 receipts, concurrent publication, missing/stale routes, exact targets, rejected
-registration, independent destination outages, maintenance across boots, hourly
-notice bounds across restart, and preservation of open
-episodes through code upgrade and rollback.
+registration, independent destination outages, retry of an unsent pause while
+quota reads fail, maintenance across boots, hourly notice bounds across restart,
+and preservation of open episodes through code upgrade and rollback.
 
 Caller-capture acceptance uses the companion process/MCP boundary with synthetic
 metadata, receipts, native subprocesses, and sockets. It covers normal empty tool

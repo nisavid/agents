@@ -117,12 +117,51 @@ def observation_failed(previous, policy):
     return state, events
 
 
+def pause_due_after_failed_read(state, policy):
+    """Return the pause that a failed-read poll may still deliver, or None.
+
+    Same conditions as raising the fallback pause, whatever this pause's reason,
+    plus quota last known to be used up. Only recipients never attempted are due.
+    """
+    episode = state.get('episode')
+    if (not episode or not episode.get('active') or policy.get('pauseWhenUnmetered') is not True
+            or not any(e['kind'] == 'reset_confirmation_required' for e in episode['events'])
+            or last_allowance(state) != 'exhausted'):
+        return None
+    return next((e for e in episode['events'] if e['kind'] == 'foreman_pause_required'
+                 and not e.get('invalidated')
+                 and any(key not in e.get('deliveries', {}) for key in ('foreman', 'parent'))), None)
+
+
 def exhausted(sample):
     """Only a finite core-window value at or above 100 is a zero allowance."""
     return any(isinstance(window, dict) and number(window.get('used_percent'))
                and window['used_percent'] >= 100
                for key, window in (sample.get('rate_limit') or {}).items()
                if key in ('primary_window', 'secondary_window'))
+
+
+def allowance(sample):
+    """Classify a reading; None means its quota value could not be read."""
+    if exhausted(sample):
+        return 'exhausted'
+    windows = [v for k, v in (sample.get('rate_limit') or {}).items()
+               if k in ('primary_window', 'secondary_window') and isinstance(v, dict)]
+    readable = windows and all(number(w.get('used_percent')) and w['used_percent'] >= 0 for w in windows)
+    return 'restored' if readable else None
+
+
+def last_allowance(state):
+    """Last readable allowance, or None.
+
+    An exhausted reading opens every episode, so within one this is a reading
+    from that episode. The record counts only if it is as recent as lastSample:
+    older releases, including one restored by a rollback, update lastSample alone.
+    """
+    record = state.get('lastReadable')
+    if record and record['asOf'] == state.get('lastReadAt'):
+        return record['allowance']
+    return allowance(state.get('lastSample') or {})
 
 
 def advance(previous, sample, account, *, now, policy=None):
@@ -133,19 +172,19 @@ def advance(previous, sample, account, *, now, policy=None):
         raise ValueError('account_mismatch')
     if state.get('accountId', account['accountId']) != account['accountId']:
         raise ValueError('state_account_mismatch')
-    windows = [v for k, v in (sample.get('rate_limit') or {}).items()
-               if k in ('primary_window', 'secondary_window') and isinstance(v, dict)]
-    used = [v['used_percent'] for v in windows if number(v.get('used_percent')) and v['used_percent'] >= 0]
     at_zero = exhausted(sample)
     main_scope = account['name'] == 'main' or account.get('alsoCurrentMain') is True
-    state.update(accountId=account['accountId'], lastSample=sample, lastReadAt=now)
+    # An unreadable reading replaces lastSample but not the last readable allowance.
+    readable = allowance(sample) or last_allowance(state)
+    state.update(accountId=account['accountId'], lastSample=sample, lastReadAt=now,
+                 lastReadable={'allowance': readable, 'asOf': now})
     events = []
     episode = state.get('episode')
     if episode and episode.get('active'):
         invalidate_daybreak_pauses(episode, account, now)
         # An available blip never rearms. A deliberate, verified release is needed.
         if not at_zero:
-            if used and len(used) == len(windows):
+            if allowance(sample) == 'restored':
                 episode['budgetStatus'] = 'allowance_restored_pending_rearm'
                 balance = decimal((sample.get('credits') or {}).get('balance'))
                 if balance is not None:

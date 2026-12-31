@@ -187,7 +187,9 @@ class UnsentFallbackPauseTests(TransportFixture):
         save(self.root / 'activation.json', {'mode': 'active',
             'binding': configuration_binding(config), 'reference': 'fixture-approval'})
         self.config = config; self.pinned = config['accounts'][1]
-        self.subject = self.pinned; self.default = ACCOUNT  # Account whose reads each poll scripts; current main.
+        self.subject = self.pinned  # The account whose reads each poll scripts.
+        self.other_reading = sample(0)  # The other account's reading; None if its read fails.
+        self.default = ACCOUNT  # The current main account; None if its credentials are unreadable.
         self.pipe = self.route('app.sock'); self.publish(self.pipe, config)
         # The parent's pause message covers the first open question. The second,
         # raised by a later reading, is the unrelated backlog.
@@ -223,10 +225,14 @@ class UnsentFallbackPauseTests(TransportFixture):
             self.registry[self.pipe] = mode; current[:] = [reading, len(self.calls)]
             self.now += 301  # Every poll may recheck routes; retry cooldown is not under test.
         def read(account, **kwargs):
-            if account['name'] != self.subject['name']:
-                return {**sample(0), **{k: account[k] for k in ('email', 'accountId') if k in account}}
-            if current[0] is None: raise RuntimeError('fixture_quota_read_failed')
-            return current[0]
+            scripted = account['name'] == self.subject['name']
+            reading = current[0] if scripted else self.other_reading
+            if reading is None: raise RuntimeError('fixture_quota_read_failed')
+            return reading if scripted else {
+                **reading, **{k: account[k] for k in ('email', 'accountId') if k in account}}
+        def default_identity():
+            if self.default is None: raise PermissionError('fixture_credentials_unreadable')
+            return {k: self.default[k] for k in ('email', 'accountId')}
         def end_poll(_):
             health = json.loads((self.root / 'health.json').read_text())
             # Every silent poll below is a decision, not an unreachable Foreman.
@@ -244,12 +250,17 @@ class UnsentFallbackPauseTests(TransportFixture):
             begin()
         begin()
         with patch('controller.read_account', side_effect=read), \
-             patch('controller.default_identity', return_value={k: self.default[k] for k in ('email', 'accountId')}), \
+             patch('controller.default_identity', side_effect=default_identity), \
              patch('controller.Transport', new=lambda *args: manager), \
              patch.object(FixtureBridge, 'send', send or FixtureBridge.send), \
              patch('controller.time.sleep', side_effect=end_poll), patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(PollsComplete): run(self.config, self.root)
         return results
+
+    def pin_daybreak_to(self, **identity):
+        self.pinned.update(identity)
+        save(self.root / 'activation.json', {'mode': 'active',
+            'binding': configuration_binding(self.config), 'reference': 'fixture-approval'})
 
     def receipts(self, poll):
         return {event['id']: event['deliveries'] for event in poll['events'] if event.get('deliveries')}
@@ -344,6 +355,55 @@ class UnsentFallbackPauseTests(TransportFixture):
         # The parent was never attempted, so its notice is still due.
         self.assertEqual([poll['sent'] for poll in later], [['fixture-parent'], []])
 
+    def test_dead_foreman_bridge_is_not_reused_for_the_other_account(self):
+        self.other_reading = sample(100)
+        self.polls((self.BOTH_DOWN, self.reading(100)))
+        self.other_reading = None
+        self.polls((self.BOTH_DOWN, None))
+        send = FixtureBridge.send; dead = []
+        def dies_after_check(bridge, target, prompt):
+            if target == 'fixture-foreman' and not dead: dead.append(bridge)
+            if bridge in dead: raise TimeoutError('fixture_connection_lost')
+            send(bridge, target, prompt)
+        first, second, third = self.polls((self.UP, None), (self.UP, None), (self.UP, None), send=dies_after_check)
+        main = json.loads((self.root / 'main.json').read_text())['episode']['events'][-1]
+        self.assertEqual({key: d['status'] for key, d in main['deliveries'].items()},
+                         {'foreman': 'outcome_unknown', 'parent': 'submitted'})
+        self.assertIsNotNone(first['pause'])
+        self.assertEqual(self.receipts(first), {})
+        self.assertEqual(first['sent'], ['fixture-parent'])  # Main's own notice.
+        self.assertEqual(second['sent'], ['fixture-foreman', 'fixture-parent'])
+        self.assertEqual({d['status'] for d in second['pause']['deliveries'].values()}, {'submitted'})
+        self.assertEqual(third['sent'], [])
+
+    def test_failed_read_ignores_a_ledger_from_the_previously_pinned_account(self):
+        old = {k: self.pinned[k] for k in ('email', 'accountId')}
+        new = {'email': 'new-daybreak@example.test', 'accountId': 'new-daybreak'}
+        fresh = self.saved()
+        for ledger in ('no pause raised', 'pause unsent'):
+            with self.subTest(ledger=ledger):
+                self.pin_daybreak_to(**old); save(self.root / 'daybreak.json', fresh)
+                if ledger == 'pause unsent': self.polls((self.BOTH_DOWN, None))
+                before = self.saved()
+                self.pin_daybreak_to(**new)
+                for poll in self.polls((self.UP, None), (self.UP, None)):
+                    self.assertEqual(poll['sent'], [])
+                    self.assertNotIn('fallbackDelivery', poll['health'])
+                self.assertEqual(self.saved(), before)
+
+    def test_failed_read_leaves_main_to_daybreak_when_both_are_the_same_account(self):
+        self.subject = ACCOUNT
+        *_, unsent = self.polls((self.BOTH_DOWN, self.reading(100)), (self.BOTH_DOWN, None))
+        self.assertIsNotNone(unsent['pause'])
+        (self.root / 'daybreak.json').unlink()
+        self.pin_daybreak_to(**{k: ACCOUNT[k] for k in ('email', 'accountId')})
+        covered, *failed = self.polls((self.UP, self.reading(50)), (self.UP, None), (self.UP, None))
+        self.assertEqual(covered['health']['status'], 'covered_by_daybreak')
+        for poll in (covered, *failed):
+            self.assertEqual(poll['sent'], [])
+            self.assertEqual(poll['events'], unsent['events'])
+            self.assertNotIn('fallbackDelivery', poll['health'])
+
     def test_unsent_spending_pause_reaches_recovered_foreman_once_while_read_fails(self):
         polls = self.polls((self.BOTH_DOWN, self.reading(100, balance='790')), (self.FOREMAN_DOWN, None),
                            (self.UP, None), (self.UP, None))
@@ -403,14 +463,6 @@ class UnsentFallbackPauseTests(TransportFixture):
             self.assertEqual(poll['events'], state['episode']['events'])
             # Dispatch silently ignores a closed episode, so a wrong selection shows only here.
             self.assertNotIn('fallbackDelivery', poll['health'])
-
-    def test_failed_read_poll_does_not_send_an_unsent_parent_notice_from_a_closed_episode(self):
-        self.polls((self.PARENT_DOWN, None))
-        state = self.saved(); state['episode']['active'] = False
-        save(self.root / 'daybreak.json', state)
-        poll, = self.polls((self.UP, None))
-        self.assertEqual(poll['sent'], [])
-        self.assertNotIn('fallbackDelivery', poll['health'])
 
     def test_invalidated_unsent_pause_is_not_sent_and_does_not_block_its_successor(self):
         self.polls((self.FOREMAN_DOWN, None))
@@ -484,6 +536,11 @@ class UnsentFallbackPauseTests(TransportFixture):
         poll, = self.polls((self.UP, None))
         self.assertEqual(poll['sent'], [])
 
+    def test_unreadable_quota_after_restoration_during_a_rollback_does_not_retry(self):
+        self.polls((self.FOREMAN_DOWN, None)); self.rolled_back_reading(50); self.rolled_back_reading(None)
+        poll, = self.polls((self.UP, None))
+        self.assertEqual(poll['sent'], [])
+
     def test_quota_used_up_again_during_a_rollback_retries_unsent_pause(self):
         self.polls((self.FOREMAN_DOWN, None), (self.FOREMAN_DOWN, self.reading(50))); self.rolled_back_reading(100)
         poll, = self.polls((self.UP, None))
@@ -504,11 +561,28 @@ class UnsentFallbackPauseTests(TransportFixture):
         self.assert_backlog_pending(poll)
         self.assertEqual(poll['health'].get('fallbackDelivery'), 'submitted')
 
-    def test_fallback_delivery_reports_submitted_only_once_the_foreman_has_the_pause(self):
-        first, second = self.polls((self.FOREMAN_DOWN, None), (self.UP, None))
-        self.assertEqual(first['health'].get('fallbackDelivery'), 'unconfirmed')
-        self.assert_backlog_pending(second)
-        self.assertEqual(second['health'].get('fallbackDelivery'), 'submitted')
+    def test_fallback_delivery_reports_the_foreman_receipt_during_a_full_outage(self):
+        first, outage = self.polls((self.PARENT_DOWN, None), (self.BOTH_DOWN, None))
+        self.assertEqual(first['sent'], ['fixture-foreman'])
+        self.assertEqual(outage['sent'], [])
+        self.assertEqual(outage['health'].get('fallbackDelivery'), 'submitted')
+
+    def test_fallback_delivery_reports_the_foreman_receipt_when_credentials_are_unreadable(self):
+        self.subject = ACCOUNT
+        self.polls((self.BOTH_DOWN, self.reading(100)), (self.PARENT_DOWN, None))
+        self.default = None
+        poll, = self.polls((self.UP, None))
+        self.assertEqual(poll['sent'], [])
+        self.assertEqual(poll['health'].get('fallbackDelivery'), 'submitted')
+
+    def test_fallback_delivery_is_silent_when_nothing_is_due_and_credentials_are_unreadable(self):
+        self.subject = ACCOUNT
+        *_, sent = self.polls((self.BOTH_DOWN, self.reading(100)), (self.UP, None))
+        self.assertEqual({d['status'] for d in sent['pause']['deliveries'].values()}, {'submitted'})
+        self.default = None
+        poll, = self.polls((self.UP, None))
+        self.assertEqual(poll['sent'], [])
+        self.assertNotIn('fallbackDelivery', poll['health'])
 
 
 class MaintenanceTests(unittest.TestCase):

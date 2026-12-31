@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TRUSTED_TEST_PYTHON = "/usr/bin/python3"
+TRUSTED_TEST_PYTHON = os.path.realpath(sys.executable)
 CLI = ROOT / "bin/hindsight-memory"
 LIB = ROOT / "lib"
 if str(LIB) not in __import__("sys").path:
@@ -4223,7 +4223,14 @@ class ControllerCliTest(unittest.TestCase):
                 prefix = os.pread(opened, length, 0).replace(
                     b"retain-indexed", b"retain-rewrote", 1
                 )
-                os.pwrite(opened, prefix, 0)
+                self.assertEqual(len(prefix), length)
+                rewriter = os.open(ledger, os.O_WRONLY)
+                try:
+                    os.pwrite(rewriter, prefix, 0)
+                    os.fsync(rewriter)
+                finally:
+                    os.close(rewriter)
+                self.assertEqual(os.pread(opened, length, 0), prefix)
                 os.write(
                     opened,
                     canonical_bytes(

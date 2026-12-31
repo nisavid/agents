@@ -14,8 +14,9 @@ all runtime state remain private and outside releases.
   pending approval notifications. The app identity must also be rechecked before
   main-account actions; a null native account ID is not identity proof.
 - Daybreak pins both email and account ID in a distinct profile. If main selects
-  that same account, Daybreak owns the single canonical episode and also applies
-  the main no-reset rule.
+  that same account, successful readings act only on Daybreak's episode, to which
+  the main no-reset rule also applies. On a failed read each name
+  [acts on its own ledger](#delivery-after-a-failed-read).
 - Zero means a finite core primary or secondary `used_percent >= 100`. Rounded
   99.999%, chatpass, model-specific usage, and `allowed=false` alone do not qualify.
 - At zero, a positive `applicable_available_count` requests confirmation for one
@@ -103,6 +104,9 @@ receipts, and sends no message or quota action. Caller adoption and approval-inb
 transfer require explicit decisions. Retain submitted and uncertain receipts
 with their original targets; uncertainty blocks automatic retry across recipient
 changes and restart. Known-unsent active events need an explicit transfer decision.
+Once delivery is active, the next qualifying poll sends them, so a decision not to
+transfer is kept only by leaving delivery in maintenance, which withholds every
+other delivery too.
 Archived episodes are not backfilled. Changing caller invalidates caller-bound
 routes; changing configuration invalidates activation. Strict fresh preflight
 still requires both exact recipients before delivery can activate.
@@ -157,8 +161,10 @@ to the existing genuine owner and adapter. Each destination has an independent
 connection: exact Foreman ID and title `Codex Foreman`, or exact parent ID,
 must pass before that recipient can receive a message. An unavailable parent
 cannot block a verified Foreman, and an unavailable Foreman cannot prevent the
-parent being informed. Known-unavailable recipients acquire no send intent;
-uncertain actual sends still require reconciliation and are never retried.
+parent being informed. Known-unavailable recipients acquire no send intent. A
+later poll sends to them after a successful exhausted reading; after a failed read
+it sends only a pause that meets the [failed-read rule](#delivery-after-a-failed-read).
+Uncertain actual sends still require reconciliation and are never retried.
 
 Multiple companions coalesce the same socket generation; a CLI without an
 inherited route publishes nothing. Destination edits do not grant access or
@@ -183,8 +189,9 @@ model turn, reset, resume or repeated pause send.
 `activation.json` outside the release controls delivery. Missing, malformed,
 explicitly held or configuration-mismatched activation means maintenance:
 quota observation continues under the same singleton locks, but native
-connection and delivery are inhibited. Restart, reboot, MCP route publication
-and successful quota reads cannot activate delivery.
+connection and delivery are inhibited. Delivery stops at once, because every send
+re-checks the record; native connection stops from the next poll. Restart, reboot,
+MCP route publication and successful quota reads cannot activate delivery.
 
 The operator records maintenance before an intentional service stop or a
 withheld activation. Activation requires an explicit verified decision
@@ -196,23 +203,85 @@ an older activation preflight cannot overwrite a newer decision. It rechecks
 maintenance before every new intent. Ordinary new delivery attempts also require
 a successful reading from the current observer poll with a finite exhausted core
 window. Retained `lastSample` and earlier preflight readings do not qualify.
-During an existing reset-confirmation wait, the separately approved
-observation-failure fallback admits only its newly generated pause and that
-pause's parent status notification, including the existing confirmation
-coalescing. It cannot admit separate sends for unrelated pending events.
+The only exception is [delivery after a failed read](#delivery-after-a-failed-read).
 A current observer reading with restored or unknown allowance blocks unsent old
 events without releasing holds or changing receipts.
 A send already in flight may finish before the maintenance command returns; stopping work remains the Foreman's job.
 
+## Delivery after a failed read
+
+This section applies only while delivery is active. In maintenance no pause is
+raised or retried, and `fallbackDelivery` is absent even if a pause is unsent.
+
+The separately approved observation-failure fallback applies only in an active
+episode with a `reset_confirmation_required` event. If the episode has no valid
+pause when a read fails, the fallback raises one and sends it in that poll,
+whatever the last readable quota value was. An unsent pause, whatever its reason,
+is retried on each later failed-read poll while all of these hold:
+
+- The episode is active and the pause is not invalidated.
+- The saved state and episode belong to the account being read.
+- `pauseWhenUnmetered` is on, with its recorded approval.
+- The episode has a `reset_confirmation_required` event.
+- The last reading in the episode whose quota value could be read was exhausted.
+- That recipient was never attempted. The Foreman's pause and the parent's status
+  notification are judged separately; an `attempting` or `outcome_unknown` receipt
+  still requires reconciliation.
+
+An unreadable reading sends nothing in its own poll and does not change which
+reading was the last readable one. After a restored reading the pause is not
+retried unless a later reading is exhausted again. The last readable value is
+saved with the account state and survives restart. A ledger last updated by a
+release that does not save it uses `lastSample` if that value is readable, and
+otherwise sends nothing.
+
+Each ledger, main's or Daybreak's, records only the observer's readings taken under
+its own name, with one exception: when both are the same account and Daybreak's own
+read fails, Daybreak's ledger records main's reading. The retry knows only what the
+pause's own ledger recorded. So an unsent pause can still be sent after the allowance was
+restored, if only the other name's reading or only the activation preflight showed
+it. That can happen with or without a pin change. Releases without the failed-read
+retry do not record main's readings in main's ledger while Daybreak covers the
+account.
+
+The parent notification keeps the existing confirmation coalescing. The fallback
+admits no separate send for other pending events, and an episode with no
+`reset_confirmation_required` event waits for a successful exhausted reading. The
+account identity check before each send still applies. Saved state from another
+account neither raises nor sends a pause; for an account pinned earlier, that holds
+only while the pin differs. On a failed read main and Daybreak each act on their own
+ledger, also when both are the same account, so one account can produce one pause
+from each.
+
+A send with an unknown outcome on a failed read does not close the connections, so
+the other name's pause can still go out in the same poll. A recipient's connection
+whose bridge process has exited, or whose pipe is broken, is not used again. That
+recipient counts as unavailable, so a pause not yet attempted stays unsent without a
+receipt, and the next poll tries to open a new connection. If that fails, the running observer does not try the same
+route again for at least five minutes, and sometimes for a little over ten; a
+newly published route is tried in the next poll. Restarting the observer can end
+that wait sooner. The other recipient's connection stays.
+After a successful read, an unknown outcome still closes both connections until the
+next poll.
+
+A retry that the app refuses leaves an `outcome_unknown` receipt, like any send
+without a confirmed result. That pause then needs reconciliation and is not sent to
+that recipient again, even after a later successful reading.
+
+When a failed-read poll has a pause due to either recipient, that name's
+`fallbackDelivery` health is `submitted` if the Foreman's receipt is submitted,
+even when the parent or unrelated events remain unsent, and `unconfirmed`
+otherwise. It is also `unconfirmed` if the saved state cannot be read, and absent
+when nothing is due or delivery is not active.
 
 ## Acceptance and installation
 
 Tests use fixture accounts, subprocesses, and sockets. No real reset or pause is
 an acceptance test. Required evidence covers quota/account boundaries, durable
 receipts, concurrent publication, missing/stale routes, exact targets, rejected
-registration, independent destination outages, maintenance across boots, hourly
-notice bounds across restart, and preservation of open
-episodes through code upgrade and rollback.
+registration, independent destination outages, retry of an unsent pause while
+quota reads fail, maintenance across boots, hourly notice bounds across restart,
+and preservation of open episodes through code upgrade and rollback.
 
 Caller-capture acceptance uses the companion process/MCP boundary with synthetic
 metadata, receipts, native subprocesses, and sockets. It covers normal empty tool

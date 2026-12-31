@@ -13,7 +13,8 @@ import subprocess
 import time
 import uuid
 
-from safeguard import advance, settle, observation_failed, decimal, invalidate_daybreak_pauses, exhausted
+from safeguard import (advance, settle, observation_failed, pause_due_after_failed_read, decimal,
+                       invalidate_daybreak_pauses, exhausted, readable_record)
 from transport import Transport, publish_candidate
 from activation import delivery_status, decision_lock
 from storage import save
@@ -47,6 +48,17 @@ def default_identity():
     claims = json.loads(base64.urlsafe_b64decode(tokens['access_token'].split('.')[1] + '==='))
     email = claims.get('email') or claims.get('https://api.openai.com/profile', {}).get('email')
     return {'email': email, 'accountId': tokens.get('account_id')}
+
+
+def identity_of(account):
+    return {'email': account['email'], 'accountId': account['accountId']}
+
+
+def ledger_belongs_to(state, account):
+    """A re-pinned account keeps its file name, so a saved ledger may be another account's."""
+    episode = state.get('episode')
+    return state.get('accountId') == account['accountId'] and (
+        not episode or identity_of(episode) == identity_of(account))
 
 
 def select_main_identity(root, template, reading):
@@ -196,8 +208,7 @@ def dispatch(state, account, config, bridge, path, *, current_observation=None,
                     continue
             with delivery_lock() if delivery_lock is not None else nullcontext():
                 fallback_pause = (event['id'] in fallback_event_ids and
-                                  event['kind'] == 'foreman_pause_required' and
-                                  event.get('reason') == 'observation_failed_during_confirmed_exhaustion')
+                                  event['kind'] == 'foreman_pause_required')
                 if not exhausted(current_observation or {}) and not fallback_pause:
                     failures.append('current_zero_required_before_delivery')
                     continue
@@ -323,9 +334,11 @@ def run(config, state_dir, *, once=False, observe_only=False):
                             if account.get('dynamicDefault'):
                                 account, state = select_main_identity(state_dir, account, reading)
                                 daybreak = next(a for a in config['accounts'] if a['name'] == 'daybreak')
-                                if reading['accountId'] == daybreak['accountId'] and reading['email'] == daybreak['email']:
+                                if identity_of(reading) == identity_of(daybreak):
                                     alias_reading = reading
                                     state['delegatedTo'] = 'daybreak'
+                                    # Main's sample stays as it was, so the record keeps that sample's time.
+                                    state['lastReadable'] = readable_record(state, reading, state.get('lastReadAt'))
                                     save(path, state)
                                     health['accounts'][name] = {'status': 'covered_by_daybreak', 'sampleAt': reading['observedAt']}
                                     continue
@@ -366,27 +379,39 @@ def run(config, state_dir, *, once=False, observe_only=False):
                                     'delivery_outcome_unknown' in str(error).split(';')):
                                 transport.close(); bridge = None
                             if not observation_acquired and armed and path.exists():
+                                pause = None
                                 try:
                                     retained = json.loads(path.read_text())
                                     if configured.get('dynamicDefault'):
                                         selected = json.loads((state_dir / 'main-selection.json').read_text())
-                                        if default_identity() != {'email': selected['email'], 'accountId': selected['accountId']}:
-                                            continue
                                         account = {**configured, 'email': selected['email'], 'accountId': selected['accountId'],
                                                    'identityGeneration': selected['generation']}
+                                    if not ledger_belongs_to(retained, account):
+                                        continue
                                     retained, new_events = observation_failed(retained, config['policy'])
+                                    pause = (new_events[0] if new_events else
+                                             pause_due_after_failed_read(retained, config['policy']))
+                                    if not pause:
+                                        continue
+                                    if configured.get('dynamicDefault') and default_identity() != identity_of(account):
+                                        continue
                                     if new_events:
                                         save(path, retained)
-                                        # Reuse this poll's recipient checks so a slow
-                                        # quota failure cannot reset its route budget.
-                                        if bridge is None:
-                                            raise RuntimeError('native_transport_unavailable')
-                                        dispatch(retained, account, config, bridge, path,
-                                                 fallback_event_ids={e['id'] for e in new_events},
-                                                 delivery_guard=lambda: delivery_status(config, state_dir)['mode'] == 'active',
-                                                 delivery_lock=lambda: decision_lock(state_dir))
+                                    # Reuse this poll's recipient checks so a slow
+                                    # quota failure cannot reset its route budget.
+                                    if bridge is None:
+                                        raise RuntimeError('native_transport_unavailable')
+                                    dispatch(retained, account, config, bridge, path,
+                                             fallback_event_ids={pause['id']},
+                                             delivery_guard=lambda: delivery_status(config, state_dir)['mode'] == 'active',
+                                             delivery_lock=lambda: decision_lock(state_dir))
                                 except Exception:
-                                    health['accounts'][name]['fallbackDelivery'] = 'unconfirmed'
+                                    # Dispatch also raises for skipped backlog and for the
+                                    # parent; the Foreman's receipt says who has the pause.
+                                    pass
+                                receipt = (pause or {}).get('deliveries', {}).get('foreman', {})
+                                health['accounts'][name]['fallbackDelivery'] = (
+                                    'submitted' if receipt.get('status') == 'submitted' else 'unconfirmed')
                 for name, account_health in health['accounts'].items():
                     account_health['protectiveStop'] = completion_status(config, state_dir, name)
                 save(state_dir / 'health.json', health)

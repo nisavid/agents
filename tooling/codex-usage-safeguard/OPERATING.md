@@ -98,8 +98,11 @@ explicit operational scope.
    handoff to the new inbox and exact Foreman. Refresh current episodes and
    receipts. Retain submitted, `attempting`, and `outcome_unknown` receipts with
    their original targets; uncertain outcomes require reconciliation rather than
-   retry. Define whether known-unsent active events may transfer. Preserve the
-   previous inbox as history, without fallback delivery or archived-event backfill.
+   retry. Define whether known-unsent active events may transfer. Once delivery is
+   active, the next qualifying poll sends them; a decision not to transfer is kept
+   only by leaving delivery in maintenance, which withholds every other delivery
+   too. Preserve the previous inbox as history, without fallback delivery or
+   archived-event backfill.
 7. Qualify the captured context through the current inherited app route and read
    both exact proposed recipients. A read proves access in that app generation.
    If delivery proof is required, separately authorize one harmless, uniquely
@@ -191,16 +194,26 @@ fallback. The companion registry coalesces duplicate generations and retains at
 most 16. Each destination checks liveness every 60 seconds, tries at most two
 candidates per poll and backs off locally up to five minutes. RPC timeout is five
 seconds; quota reads begin concurrently. Observation-failure fallback uses the
-connections checked in that poll; unavailable recipients can be checked again
-in a later poll. These are best-effort safeguards, not a hard spending cap or an
-app-boot guarantee.
+connections checked in that poll. Unavailable recipients are checked again in
+later polls. While reads keep failing, a later poll retries only an unsent pause
+that meets the [failed-read rule](SPEC.md#delivery-after-a-failed-read); every
+other unsent event waits for a successful exhausted reading. These are
+best-effort safeguards, not a hard spending cap or an app-boot guarantee.
 
 The controller can send through a verified Foreman connection even when the
 parent is unreadable. An unavailable recipient remains unsent without an
 `attempting` or uncertain receipt. A real send with unknown outcome retains its
 original reconciliation requirement, even if another destination later works.
 `status` reports persistent delivery mode, observation freshness and per-recipient
-availability separately. A healthy systemd process alone is not acceptance.
+availability separately. After a failed read, `fallbackDelivery: submitted` means the
+pause was sent to the Foreman, not that work stopped; on `unconfirmed`, do not assume
+the Foreman has it. An absent value, in active delivery or in maintenance, does not
+show that the Foreman has the pause: it may be unsent or have an uncertain receipt.
+Check the Foreman's receipt in `status`, at
+`episodes.<account>.deliveries.foreman_pause_required.foreman`. If
+`foreman_pause_required` is listed without a `foreman` receipt, the pause is unsent.
+See [SPEC.md](SPEC.md#delivery-after-a-failed-read). A healthy systemd process alone
+is not acceptance.
 
 Failed checks keep bounded `lastFailures` in each recipient's health: category,
 stage, numeric RPC code and recipient role when available. Raw error text and
@@ -241,12 +254,10 @@ both locks, then verify the exact owner/Foreman/parent route before restarting.
 
 Ordinary new sends require a successful exhausted core-window reading from the
 current observer poll. Retained `lastSample`, activation preflight, and earlier
-successful polls cannot supply that evidence after a failed read. During an
-existing reset-confirmation wait, a separately approved observation-failure
-fallback can send the newly generated pause and its parent status notification,
-including the existing confirmation coalescing. That exception does not admit
-separate sends for other pending events. Submitted and uncertain receipts retain
-their no-replay rules.
+successful polls cannot supply that evidence after a failed read. The only exception,
+the separately approved observation-failure fallback, is defined in
+[Delivery after a failed read](SPEC.md#delivery-after-a-failed-read). Submitted and
+uncertain receipts retain their no-replay rules.
 
 A Daybreak no-reset pause is conditional on Daybreak still being the default
 main account. Dispatch checks that identity before each unsent recipient. A
@@ -276,10 +287,11 @@ python3 activation.py --config "$private_config" --state-dir "$existing_state" \
 
 Persist maintenance **before** stopping the service or staging an upgrade. The
 controller checks it each poll and serializes each new intent/send/receipt with
-maintenance decisions. The maintenance command waits for an already-started
-send to finish; inspect its receipt before claiming a stop. A newer maintenance
-decision supersedes an older activation still running preflight. Keep
-both locks and all account/approval/delivery state. Observe the recorded
+maintenance decisions. Delivery stops at once, because every send re-checks the
+record; native connection stops from the next poll. The maintenance command waits
+for an already-started send to finish; inspect its receipt before claiming a stop.
+A newer maintenance decision supersedes an older activation still running
+preflight. Keep both locks and all account/approval/delivery state. Observe the recorded
 maintenance mode before proceeding with a handoff.
 
 Activation writes maintenance first, then performs fresh read-only account and
@@ -289,9 +301,29 @@ pending episodes and uncertain receipts before activation; do not rewind or
 replay them. A current observer reading with restored or unknown core allowance
 blocks new sends from an old pending episode while preserving its receipts and
 any separate hold. A successful preflight does not replace the next observer
-poll's evidence. Configuration edits require a new activation decision/preflight.
+poll's evidence. The preflight's reading is not recorded, so if the first quota read
+after activation fails, a pause from before may still be sent. Configuration edits
+require a new activation decision/preflight.
 A route renewal alone never clears maintenance. This helper does not release
 Foreman holds or redeem quota resets.
+
+Changing the pinned Daybreak account is not supported yet. The old account's
+`daybreak.json` stays in place, so every Daybreak reading of the new account ID is
+rejected with `state_account_mismatch` and raises no pause. If the new account is
+also main's account, main's successful readings are not checked either. If `status`
+shows that reason, treat the account as unprotected: record maintenance, restore the
+pin whose account ID matches `accountId` in `daybreak.json`, and restart the observer.
+Delivery then needs a new activation. Do not delete or move the ledger; it holds
+receipts.
+
+Changing only the pinned email counts as a pin change too, while an episode opened
+under the earlier email is active. Successful readings go on using that episode, but a
+failed read ignores Daybreak's ledger, so no pause is raised or sent from it then. The
+episode cannot be released under the new email, and `status` does not show
+`state_account_mismatch`. Restore the earlier email in the same way, together with an
+auth file that signs in with it. If that sign-in no longer exists, do not restore the
+email: every Daybreak read would fail with `identity_mismatch`, and delivery could not
+be activated. Keep the new email and treat the account as unprotected.
 
 ## Confirm a reset and release a hold
 

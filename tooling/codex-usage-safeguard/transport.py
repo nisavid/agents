@@ -4,6 +4,7 @@ The companion only offers inherited routes. Only the singleton observer opens
 native connections, using its existing genuine registration and exact targets.
 Quota, approval, and delivery state are never modified by this module.
 """
+from contextlib import suppress
 import fcntl
 import hashlib
 import json
@@ -154,10 +155,15 @@ class _Destination:
         value['retryAt'] = self.clock() + min(300, 5 * 2 ** min(value['attempts'] - 1, 6))
         save(self.root / 'health.json', value)
 
+    def current(self):
+        """Never reuse a connection whose bridge process has ended."""
+        if self.bridge is not None and self.bridge.exited: self.close()
+        return self.bridge
+
     def connection(self):
         now = self.clock()
         failures = []
-        if self.bridge is not None:
+        if self.current() is not None:
             if now - self.checked_at < 60:
                 return self.bridge
             try:
@@ -211,8 +217,11 @@ class _Destination:
         raise RuntimeError('transport_unavailable_requires_registration_or_app_recovery')
 
     def close(self):
-        if self.bridge is not None: self.bridge.close()
+        bridge = self.bridge
         self.bridge = None; self.route = None; self.checked_at = 0
+        # One failed close must not keep the other connection or end the observer.
+        with suppress(OSError):
+            if bridge is not None: bridge.close()
 
 
 class Transport:
@@ -292,7 +301,7 @@ class Transport:
 
     def for_recipient(self, recipient):
         """None means known unsent; the controller must not record send intent."""
-        return self.destinations[recipient].bridge
+        return self.destinations[recipient].current()
 
     def close(self):
         for destination in self.destinations.values(): destination.close()

@@ -4,6 +4,7 @@ Use only an existing genuine owner registration and an inherited app route.
 This private app interface is version-specific; do not discover sockets or
 substitute another caller if authorization fails.
 """
+from contextlib import suppress
 import json
 import os
 import select
@@ -55,6 +56,7 @@ class NativeBridge:
         self.context = context
         self.seq = 0
         self.buffer = b""
+        self.broken = False
         env = dict(os.environ, CODEX_APP_TOOLS_CALLER_HOST_ID=context["host"], CODEX_APP_TOOLS_PIPE_PATH=pipe)
         self.proc = subprocess.Popen([config["nodeBinary"], config["nativeBridgeScript"]], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
@@ -67,12 +69,21 @@ class NativeBridge:
             self.close()
             raise
 
+    @property
+    def exited(self):
+        """A failed call can show this before the process has been reaped."""
+        return self.broken or self.proc.poll() is not None
+
     def rpc(self, method, params):
         stage = params.get('name', method) if method == 'tools/call' else method
         self.seq += 1
         request = {"jsonrpc":"2.0", "id":self.seq, "method":method, "params":params}
-        self.proc.stdin.write((json.dumps(request)+"\n").encode())
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write((json.dumps(request)+"\n").encode())
+            self.proc.stdin.flush()
+        except OSError:
+            self.broken = True
+            raise
         deadline = time.monotonic()+5
         while time.monotonic() < deadline:
             if b"\n" not in self.buffer:
@@ -80,6 +91,7 @@ class NativeBridge:
                     break
                 chunk = os.read(self.proc.stdout.fileno(), 65536)
                 if not chunk:
+                    self.broken = True
                     raise NativeBridgeError('native_bridge_exited', stage=stage)
                 self.buffer += chunk
             while b"\n" in self.buffer:
@@ -133,7 +145,9 @@ class NativeBridge:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
-        self.proc.stdin.close()
+        # After a failed send, closing flushes the unsent message into the dead pipe.
+        with suppress(OSError):
+            self.proc.stdin.close()
         self.proc.stdout.close()
 
 

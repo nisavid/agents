@@ -209,6 +209,9 @@ A send already in flight may finish before the maintenance command returns; stop
 
 ## Delivery after a failed read
 
+This section applies only while delivery is active. In maintenance no pause is
+raised or retried, and `fallbackDelivery` is absent even if a pause is unsent.
+
 The separately approved observation-failure fallback applies only in an active
 episode with a `reset_confirmation_required` event. If the episode has no valid
 pause when a read fails, the fallback raises one and sends it in that poll,
@@ -226,7 +229,8 @@ is retried on each later failed-read poll while all of these hold:
 
 An unreadable reading sends nothing in its own poll and does not change which
 reading was the last readable one. After a restored reading the pause is not
-retried unless a later reading is exhausted again. The last readable value is
+retried unless a later reading is exhausted again. For main, both rules include
+readings taken while Daybreak covers the same account. The last readable value is
 saved with the account state and survives restart. A ledger last updated by a
 release that does not save it uses `lastSample` if that value is readable, and
 otherwise sends nothing.
@@ -245,7 +249,7 @@ When a failed-read poll has a pause due to either recipient, that account's
 `fallbackDelivery` health is `submitted` if the Foreman's receipt is submitted,
 even when the parent or unrelated events remain unsent, and `unconfirmed`
 otherwise. It is also `unconfirmed` if the saved state cannot be read, and absent
-when nothing is due.
+when nothing is due or delivery is not active.
 
 ## Acceptance and installation
 

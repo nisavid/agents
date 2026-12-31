@@ -4,6 +4,7 @@ The companion only offers inherited routes. Only the singleton observer opens
 native connections, using its existing genuine registration and exact targets.
 Quota, approval, and delivery state are never modified by this module.
 """
+from contextlib import suppress
 import fcntl
 import hashlib
 import json
@@ -211,8 +212,9 @@ class _Destination:
         raise RuntimeError('transport_unavailable_requires_registration_or_app_recovery')
 
     def close(self):
-        if self.bridge is not None: self.bridge.close()
+        bridge = self.bridge
         self.bridge = None; self.route = None; self.checked_at = 0
+        if bridge is not None: bridge.close()
 
 
 class Transport:
@@ -295,4 +297,6 @@ class Transport:
         return self.destinations[recipient].bridge
 
     def close(self):
-        for destination in self.destinations.values(): destination.close()
+        for destination in self.destinations.values():
+            # One failed close must not keep the other connection or end the observer.
+            with suppress(OSError): destination.close()

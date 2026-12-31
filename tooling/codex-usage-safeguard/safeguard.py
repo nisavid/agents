@@ -167,6 +167,11 @@ def last_allowance(state):
     return allowance(state.get('lastSample') or {})
 
 
+def readable_record(state, sample, as_of):
+    """An unreadable sample keeps the last readable allowance."""
+    return {'allowance': allowance(sample) or last_allowance(state), 'asOf': as_of}
+
+
 def advance(previous, sample, account, *, now, policy=None):
     """Consume one fresh profile reading; emit persistent intents, never actions."""
     state = copy.deepcopy(previous)
@@ -177,10 +182,8 @@ def advance(previous, sample, account, *, now, policy=None):
         raise ValueError('state_account_mismatch')
     at_zero = exhausted(sample)
     main_scope = account['name'] == 'main' or account.get('alsoCurrentMain') is True
-    # An unreadable reading replaces lastSample but not the last readable allowance.
-    readable = allowance(sample) or last_allowance(state)
     state.update(accountId=account['accountId'], lastSample=sample, lastReadAt=now,
-                 lastReadable={'allowance': readable, 'asOf': now})
+                 lastReadable=readable_record(state, sample, now))
     events = []
     episode = state.get('episode')
     if episode and episode.get('active'):

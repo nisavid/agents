@@ -14,7 +14,7 @@ import time
 import uuid
 
 from safeguard import (advance, settle, observation_failed, pause_due_after_failed_read, decimal,
-                       invalidate_daybreak_pauses, exhausted)
+                       invalidate_daybreak_pauses, exhausted, readable_record)
 from transport import Transport, publish_candidate
 from activation import delivery_status, decision_lock
 from storage import save
@@ -339,9 +339,11 @@ def run(config, state_dir, *, once=False, observe_only=False):
                             if account.get('dynamicDefault'):
                                 account, state = select_main_identity(state_dir, account, reading)
                                 daybreak = next(a for a in config['accounts'] if a['name'] == 'daybreak')
-                                if reading['accountId'] == daybreak['accountId'] and reading['email'] == daybreak['email']:
+                                if identity_of(reading) == identity_of(daybreak):
                                     alias_reading = reading
                                     state['delegatedTo'] = 'daybreak'
+                                    # Main's sample stays as it was, so the record keeps that sample's time.
+                                    state['lastReadable'] = readable_record(state, reading, state.get('lastReadAt'))
                                     save(path, state)
                                     health['accounts'][name] = {'status': 'covered_by_daybreak', 'sampleAt': reading['observedAt']}
                                     continue

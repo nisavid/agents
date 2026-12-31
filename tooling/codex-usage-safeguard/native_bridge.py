@@ -4,6 +4,7 @@ Use only an existing genuine owner registration and an inherited app route.
 This private app interface is version-specific; do not discover sockets or
 substitute another caller if authorization fails.
 """
+from contextlib import suppress
 import json
 import os
 import select
@@ -133,7 +134,9 @@ class NativeBridge:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
-        self.proc.stdin.close()
+        # After a failed send, closing flushes the unsent message into the dead pipe.
+        with suppress(OSError):
+            self.proc.stdin.close()
         self.proc.stdout.close()
 
 

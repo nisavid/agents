@@ -207,8 +207,9 @@ original reconciliation requirement, even if another destination later works.
 `status` reports persistent delivery mode, observation freshness and per-recipient
 availability separately. After a failed read, `fallbackDelivery: submitted` means the
 pause was sent to the Foreman, not that work stopped; on `unconfirmed`, do not assume
-the Foreman has it. See [SPEC.md](SPEC.md#delivery-after-a-failed-read). A healthy
-systemd process alone is not acceptance.
+the Foreman has it. If it is absent in maintenance, a pause may still be unsent. See
+[SPEC.md](SPEC.md#delivery-after-a-failed-read). A healthy systemd process alone is
+not acceptance.
 
 Failed checks keep bounded `lastFailures` in each recipient's health: category,
 stage, numeric RPC code and recipient role when available. Raw error text and

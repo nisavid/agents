@@ -19,10 +19,11 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 import sys
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TRUSTED_TEST_PYTHON = "/usr/bin/python3"
+TRUSTED_TEST_PYTHON = os.path.realpath(sys.executable)
 MIGRATION_ARTIFACT_DIGEST = "3" * 64
 SOURCE_BANK_REF = {"profile_id": "core", "bank_id": "historical-candidate"}
 TARGET_BANK_REF = {"profile_id": "core", "bank_id": "engineering"}
@@ -3258,14 +3259,215 @@ class AdminMigrationAdapterContractTest(unittest.TestCase):
         elif operation == "export-bank":
             Path(admin_args[4]).write_bytes(cls.ARCHIVE_PAYLOAD)
 
-    def trusted_admin(self, root):
+    def trusted_admin(self, root, *, interpreter=TRUSTED_TEST_PYTHON):
         executable = Path(root) / "hindsight-admin"
         executable.write_text(
-            f"#!{TRUSTED_TEST_PYTHON}\nraise SystemExit('test seam only')\n",
+            f"#!{interpreter}\nraise SystemExit('test seam only')\n",
             encoding="utf-8",
         )
         executable.chmod(0o700)
         return executable
+
+    @staticmethod
+    def _ensure_private_dir(path, stop_at):
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        current = path
+        while True:
+            current.chmod(0o700)
+            if current == stop_at:
+                break
+            current = current.parent
+
+    @staticmethod
+    def _iter_stdlib_py_modules(source, skip_dirs):
+        for dirpath, dirnames, filenames in os.walk(source):
+            dirnames[:] = [
+                name for name in dirnames if name not in skip_dirs
+            ]
+            directory = Path(dirpath)
+            for name in filenames:
+                if not name.endswith(".py"):
+                    continue
+                module_path = directory / name
+                try:
+                    payload = module_path.read_bytes()
+                except OSError:
+                    continue
+                yield module_path.relative_to(source), payload
+
+    @classmethod
+    def isolated_interpreter_prefix_probe(cls, prefix_root, argv, **kwargs):
+        probe = subprocess.run(
+            argv,
+            **{**kwargs, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE},
+        )
+        if probe.returncode != 0:
+            return probe
+        values = [
+            bytes.fromhex(line).decode("utf-8")
+            for line in probe.stdout.splitlines()
+        ]
+        if len(values) < 5:
+            raise RuntimeError(
+                f"unexpected interpreter prefix probe output: {len(values)} lines"
+            )
+        base_homes = tuple(
+            dict.fromkeys(
+                Path(value).resolve(strict=True)
+                for value in values[2:4]
+            )
+        )
+        zip_rel = None
+        zip_sources = []
+        dir_sources = []
+        dynload_sources = []
+        for raw in values[4:]:
+            if not raw:
+                continue
+            candidate = Path(raw)
+            try:
+                resolved_candidate = (
+                    candidate.resolve(strict=True)
+                    if candidate.exists()
+                    else candidate.parent.resolve(strict=True) / candidate.name
+                )
+            except OSError:
+                continue
+            relative = None
+            for home in base_homes:
+                try:
+                    relative = resolved_candidate.relative_to(home)
+                    break
+                except ValueError:
+                    continue
+            if relative is None:
+                continue
+            if raw.endswith(".zip"):
+                zip_rel = relative
+                if candidate.is_file():
+                    zip_sources.append(candidate)
+            elif candidate.is_dir():
+                if candidate.name == "lib-dynload":
+                    dynload_sources.append((candidate, relative))
+                else:
+                    dir_sources.append((candidate, relative))
+        if not zip_sources and not dir_sources:
+            raise RuntimeError(
+                "interpreter prefix probe yielded no stdlib sources under base_homes"
+            )
+        prefix_root = Path(prefix_root).resolve()
+        cls._ensure_private_dir(prefix_root, prefix_root)
+        skip_dirs = {
+            "__pycache__",
+            "site-packages",
+            "dist-packages",
+            "test",
+            "tests",
+            "idlelib",
+            "tkinter",
+            "turtledemo",
+            "ensurepip",
+            "lib-dynload",
+        }
+        staged_entries = []
+        if zip_rel is not None:
+            zip_path = prefix_root / zip_rel
+            cls._ensure_private_dir(zip_path.parent, prefix_root)
+            seen = set()
+            with zipfile.ZipFile(
+                zip_path, "w", compression=zipfile.ZIP_STORED
+            ) as archive:
+                for source in zip_sources:
+                    with zipfile.ZipFile(source, "r") as existing:
+                        for info in existing.infolist():
+                            if info.is_dir() or info.filename in seen:
+                                continue
+                            seen.add(info.filename)
+                            archive.writestr(
+                                info.filename, existing.read(info.filename)
+                            )
+                for source, _relative in dir_sources:
+                    for rel_module, payload in cls._iter_stdlib_py_modules(
+                        source, skip_dirs
+                    ):
+                        arcname = rel_module.as_posix()
+                        if arcname in seen:
+                            continue
+                        seen.add(arcname)
+                        archive.writestr(arcname, payload)
+            if not seen:
+                raise RuntimeError("isolated interpreter stdlib zip is empty")
+            zip_path.chmod(0o600)
+            staged_entries.append(zip_path)
+        else:
+            for source, relative in dir_sources:
+                destination_root = prefix_root / relative
+                cls._ensure_private_dir(destination_root, prefix_root)
+                created_dirs = {destination_root}
+                staged_any = False
+                for rel_module, payload in cls._iter_stdlib_py_modules(
+                    source, skip_dirs
+                ):
+                    target = destination_root / rel_module
+                    if target.parent not in created_dirs:
+                        cls._ensure_private_dir(target.parent, prefix_root)
+                        created_dirs.add(target.parent)
+                    target.write_bytes(payload)
+                    target.chmod(0o600)
+                    staged_any = True
+                if staged_any:
+                    staged_entries.append(destination_root)
+            if not staged_entries:
+                raise RuntimeError(
+                    "isolated interpreter stdlib staging is empty"
+                )
+        for source, relative in dynload_sources:
+            destination_root = prefix_root / relative
+            cls._ensure_private_dir(destination_root, prefix_root)
+            staged_any = False
+            for item in source.iterdir():
+                if not item.is_file():
+                    continue
+                try:
+                    payload = item.read_bytes()
+                except OSError:
+                    continue
+                target = destination_root / item.name
+                target.write_bytes(payload)
+                target.chmod(0o600)
+                staged_any = True
+            if staged_any:
+                staged_entries.append(destination_root)
+        probe_paths = (
+            prefix_root,
+            prefix_root,
+            prefix_root,
+            prefix_root,
+            *staged_entries,
+        )
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            "\n".join(
+                str(value).encode("utf-8").hex() for value in probe_paths
+            )
+            + "\n",
+            "",
+        )
+
+    @classmethod
+    def real_subprocess_runner(cls, prefix_root):
+        def run(argv, **kwargs):
+            if "HINDSIGHT_INTERPRETER_PREFIX_V1" in argv[-1]:
+                return cls.isolated_interpreter_prefix_probe(
+                    prefix_root, argv, **kwargs
+                )
+            probe = cls.probe_response(argv)
+            if probe is not None:
+                return probe
+            return subprocess.run(argv, **kwargs)
+
+        return run
 
     @staticmethod
     def runtime_manifest(path):
@@ -3849,8 +4051,40 @@ class AdminMigrationAdapterContractTest(unittest.TestCase):
         with self.assertRaisesRegex(MigrationAdapterError, "identity changed"):
             adapter.backup(archive, "a" * 64)
 
+    def test_resolves_symlinked_interpreter_alias_to_canonical_target_and_revalidates_it(
+        self,
+    ):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        alias = root / "python3-alias"
+        alias.symlink_to(TRUSTED_TEST_PYTHON)
+        executable = self.trusted_admin(root, interpreter=str(alias))
+        calls = []
+        adapter = AdminMigrationAdapter(
+            admin_executable=str(executable),
+            argv_factory=hindsight_admin_argv,
+            runner=self.versioned_runner(calls),
+        )
+        adapter.backup(self.private_archive(), self.ARCHIVE_DIGEST)
+
+        self.assertNotEqual(str(alias), TRUSTED_TEST_PYTHON)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(
+            all(argv[0] == TRUSTED_TEST_PYTHON for argv, _kwargs in calls)
+        )
+
+        replacement = root / "python3-other"
+        replacement.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        replacement.chmod(0o700)
+        alias.unlink()
+        alias.symlink_to(replacement)
+
+        with self.assertRaisesRegex(MigrationAdapterError, "identity changed"):
+            adapter.backup(self.private_archive(), "a" * 64)
+        self.assertEqual(len(calls), 4)
+
     def test_descriptor_binding_executes_with_the_real_subprocess_runner(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        prefix_root = root / "interpreter-prefix"
         executable = root / "hindsight-admin"
         executable.write_text(
             f"#!{TRUSTED_TEST_PYTHON}\n"
@@ -3860,18 +4094,10 @@ class AdminMigrationAdapterContractTest(unittest.TestCase):
         )
         executable.chmod(0o700)
 
-        def runner(argv, **kwargs):
-            if "HINDSIGHT_INTERPRETER_PREFIX_V1" in argv[-1]:
-                return subprocess.run(argv, **kwargs)
-            probe = self.probe_response(argv)
-            if probe is not None:
-                return probe
-            return subprocess.run(argv, **kwargs)
-
         adapter = AdminMigrationAdapter(
             admin_executable=str(executable),
             argv_factory=hindsight_admin_argv,
-            runner=runner,
+            runner=self.real_subprocess_runner(prefix_root),
         )
 
         self.assertEqual(
@@ -3881,6 +4107,7 @@ class AdminMigrationAdapterContractTest(unittest.TestCase):
 
     def test_input_archive_subprocess_consumes_read_only_snapshot_descriptor(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        prefix_root = root / "interpreter-prefix"
         marker = root / "consumed"
         executable = root / "hindsight-admin"
         executable.write_text(
@@ -3892,18 +4119,10 @@ class AdminMigrationAdapterContractTest(unittest.TestCase):
         )
         executable.chmod(0o700)
 
-        def runner(argv, **kwargs):
-            if "HINDSIGHT_INTERPRETER_PREFIX_V1" in argv[-1]:
-                return subprocess.run(argv, **kwargs)
-            probe = self.probe_response(argv)
-            if probe is not None:
-                return probe
-            return subprocess.run(argv, **kwargs)
-
         adapter = AdminMigrationAdapter(
             admin_executable=str(executable),
             argv_factory=hindsight_admin_argv,
-            runner=runner,
+            runner=self.real_subprocess_runner(prefix_root),
         )
         archive = Path(self.private_archive())
         archive.write_bytes(self.ARCHIVE_PAYLOAD)

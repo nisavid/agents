@@ -316,10 +316,14 @@ pin whose account ID matches `accountId` in `daybreak.json`, and restart the obs
 Delivery then needs a new activation. Do not delete or move the ledger; it holds
 receipts.
 
-Changing only the pinned email counts as a pin change too. Successful readings go on
-using the earlier episode, but a failed read ignores its ledger, so no pause is
-raised or sent then, and `status` does not show `state_account_mismatch`. Restore
-the earlier email in the same way.
+Changing only the pinned email counts as a pin change too, while an episode opened
+under the earlier email is active. Successful readings go on using that episode, but a
+failed read ignores Daybreak's ledger, so no pause is raised or sent from it then. The
+episode cannot be released under the new email, and `status` does not show
+`state_account_mismatch`. Restore the earlier email in the same way, together with an
+auth file that signs in with it. If that sign-in no longer exists, do not restore the
+email: every Daybreak read would fail with `identity_mismatch`, and delivery could not
+be activated. Keep the new email and treat the account as unprotected.
 
 ## Confirm a reset and release a hold
 

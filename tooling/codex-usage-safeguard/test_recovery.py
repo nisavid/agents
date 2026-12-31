@@ -459,7 +459,7 @@ class UnsentFallbackPauseTests(TransportFixture):
                     self.assertNotIn('fallbackDelivery', poll['health'])
                 self.assertEqual(self.saved(), before)
 
-    def test_failed_read_leaves_main_to_daybreak_when_both_are_the_same_account(self):
+    def test_main_pause_is_not_retried_after_main_read_restored_allowance_under_daybreaks_pin(self):
         self.subject = ACCOUNT
         *_, unsent = self.polls((self.BOTH_DOWN, self.reading(100)), (self.BOTH_DOWN, None))
         self.assertIsNotNone(unsent['pause'])
@@ -472,17 +472,18 @@ class UnsentFallbackPauseTests(TransportFixture):
             self.assertEqual(poll['events'], unsent['events'])
             self.assertNotIn('fallbackDelivery', poll['health'])
 
-    def main_polls_after_daybreak_is_pinned_to_its_account(self, ledger, *before):
-        """Run main's earlier polls, pin Daybreak to main with this ledger, then fail both reads twice."""
+    def main_polls_after_daybreak_is_pinned_to_its_account(self, ledger, *after):
+        """Let main confirm an exhaustion, pin Daybreak to main with this ledger, then fail both reads."""
         for name in ('main.json', 'main-selection.json'): (self.root / name).unlink(missing_ok=True)
         self.subject = ACCOUNT; self.other_reading = sample(0)
         self.pin_daybreak_to(email='old-daybreak@example.test', accountId='old-daybreak')
-        *_, earlier = self.polls(*before)
+        pending, = self.polls((self.UP, sample(100)))
+        self.assertEqual([e['kind'] for e in pending['events']], ['reset_confirmation_required'])
         self.pin_daybreak_to(**{k: ACCOUNT[k] for k in ('email', 'accountId')})
         path = self.root / 'daybreak.json'; path.unlink(missing_ok=True)
-        if ledger is not None: path.write_text(ledger if isinstance(ledger, str) else json.dumps(ledger))
+        if ledger is not None: save(path, ledger)
         self.other_reading = None
-        return earlier, *self.polls((self.UP, None), (self.UP, None))
+        return self.polls(*((mode, None) for mode in after))
 
     def daybreak_ledger(self, *readings):
         """A ledger that Daybreak recorded for main's account while it was also main."""
@@ -492,19 +493,21 @@ class UnsentFallbackPauseTests(TransportFixture):
             state, _ = advance(state, reading, account, now=10 + index, policy=self.config['policy'])
         return state
 
+    def daybreak_ledgers_without_a_pause_to_retry(self):
+        """Ledgers beside a Daybreak pin on main's account that a failed Daybreak read sends nothing from."""
+        ledgers = {'no ledger': None, "another account's ledger": self.saved(),
+                   'only unreadable readings': self.daybreak_ledger(sample(None)),
+                   'only a restored reading': self.daybreak_ledger(sample(50)),
+                   'episode without a reset confirmation': self.daybreak_ledger(sample(100, resets=0))}
+        self.assertNotIn('episode', ledgers['only unreadable readings'])
+        self.assertEqual([e['kind'] for e in ledgers['episode without a reset confirmation']['episode']['events']],
+                         ['foreman_pause_required'])
+        return ledgers
+
     def test_failed_read_raises_mains_pause_when_daybreak_names_the_same_account(self):
-        another_account = self.saved()
-        unreadable_only = self.daybreak_ledger(sample(None))
-        self.assertNotIn('episode', unreadable_only)
-        no_reset = self.daybreak_ledger(sample(100, resets=0))
-        self.assertEqual([e['kind'] for e in no_reset['episode']['events']], ['foreman_pause_required'])
-        for name, ledger in {'no ledger': None, "another account's ledger": another_account,
-                             'only unreadable readings': unreadable_only,
-                             'episode without a reset confirmation': no_reset}.items():
+        for name, ledger in self.daybreak_ledgers_without_a_pause_to_retry().items():
             with self.subTest(daybreak=name):
-                pending, first, second = self.main_polls_after_daybreak_is_pinned_to_its_account(
-                    ledger, (self.UP, sample(100)))
-                self.assertEqual([e['kind'] for e in pending['events']], ['reset_confirmation_required'])
+                first, second = self.main_polls_after_daybreak_is_pinned_to_its_account(ledger, self.UP, self.UP)
                 self.assertEqual(first['sent'], ['fixture-foreman', 'fixture-parent'])
                 self.assertEqual(first['pause']['reason'], self.REASON)
                 self.assertEqual({k: d['status'] for k, d in first['pause']['deliveries'].items()},
@@ -512,25 +515,24 @@ class UnsentFallbackPauseTests(TransportFixture):
                 self.assertEqual(first['health']['fallbackDelivery'], 'submitted')
                 self.assertEqual(second['sent'], [])
 
-    def test_failed_read_leaves_mains_retry_only_to_a_daybreak_ledger_of_that_account(self):
-        another_account = self.saved()
-        both_down = ((self.BOTH_DOWN, sample(100)), (self.BOTH_DOWN, None))
-        for name, ledger in {'no ledger': None, "another account's ledger": another_account,
-                             'unreadable ledger': '{'}.items():
+    def test_mains_unsent_pause_is_retried_once_when_daybreak_names_the_same_account(self):
+        one_pause = ['fixture-foreman', 'fixture-parent']
+        cases = {name: (ledger, one_pause) for name, ledger in
+                 self.daybreak_ledgers_without_a_pause_to_retry().items()}
+        # Each name acts on its own ledger, so here each sends its own pause.
+        cases['its own confirmed exhaustion'] = (self.daybreak_ledger(sample(100)), one_pause * 2)
+        for name, (ledger, sent) in cases.items():
             with self.subTest(daybreak=name):
-                unsent, first, second = self.main_polls_after_daybreak_is_pinned_to_its_account(ledger, *both_down)
-                self.assertEqual(self.receipts(unsent), {})
-                self.assertEqual(first['sent'], ['fixture-foreman', 'fixture-parent'])
-                self.assertEqual(first['pause']['id'], unsent['pause']['id'])
-                self.assertEqual(set(first['pause']['deliveries']), {'foreman', 'parent'})
-                self.assertEqual(second['sent'], [])
-        with self.subTest(daybreak='its own ledger'):
-            unsent, first, second = self.main_polls_after_daybreak_is_pinned_to_its_account(
-                self.daybreak_ledger(sample(100)), *both_down)
-            self.assertEqual(first['sent'], ['fixture-foreman', 'fixture-parent'])  # Daybreak's own pause.
-            self.assertEqual(first['events'], unsent['events'])
-            self.assertNotIn('fallbackDelivery', first['health'])
-            self.assertEqual(second['sent'], [])
+                down, back, later = self.main_polls_after_daybreak_is_pinned_to_its_account(
+                    ledger, self.BOTH_DOWN, self.UP, self.UP)
+                self.assertEqual(down['pause']['reason'], self.REASON)
+                self.assertNotIn(down['pause']['id'], self.receipts(down))
+                self.assertEqual(down['health']['fallbackDelivery'], 'unconfirmed')
+                self.assertEqual(back['sent'], sent)
+                self.assertEqual(back['pause']['id'], down['pause']['id'])
+                self.assertEqual({k: d['status'] for k, d in back['pause']['deliveries'].items()},
+                                 {'foreman': 'submitted', 'parent': 'submitted'})
+                self.assertEqual(later['sent'], [])
 
     def test_allowance_restored_while_daybreak_covers_main_ends_mains_unsent_pause(self):
         self.subject = ACCOUNT

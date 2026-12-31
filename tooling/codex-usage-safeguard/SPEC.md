@@ -14,8 +14,9 @@ all runtime state remain private and outside releases.
   pending approval notifications. The app identity must also be rechecked before
   main-account actions; a null native account ID is not identity proof.
 - Daybreak pins both email and account ID in a distinct profile. If main selects
-  that same account, Daybreak owns the single canonical episode and also applies
-  the main no-reset rule.
+  that same account, successful readings act only on Daybreak's episode, which also
+  applies the main no-reset rule. On a failed read each name
+  [acts on its own ledger](#delivery-after-a-failed-read).
 - Zero means a finite core primary or secondary `used_percent >= 100`. Rounded
   99.999%, chatpass, model-specific usage, and `allowed=false` alone do not qualify.
 - At zero, a positive `applicable_available_count` requests confirmation for one
@@ -248,10 +249,9 @@ admits no separate send for other pending events, and an episode with no
 `reset_confirmation_required` event waits for a successful exhausted reading. The
 account identity check before each send still applies. Saved state from another
 account neither raises nor sends a pause; for an account pinned earlier, that holds
-only while the pin differs. When main and Daybreak are the same account, a failed
-read still raises and sends main's own pause, so each may raise one. Main's unsent
-pause is then not retried if Daybreak's saved state can be read and belongs to that
-account; only Daybreak's own pause, if it has one, is.
+only while the pin differs. On a failed read main and Daybreak each act on their own
+ledger, also when both are the same account, so one account can produce one pause
+from each.
 
 A send with an unknown outcome closes the connections, so the other account's
 pause waits unsent for the next poll.

@@ -106,13 +106,18 @@ def reset_count(sample):
     return count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None
 
 
-def observation_failed(previous, policy):
+def fallback_applies(episode, policy):
     """The approved fallback applies only during an existing reset-confirmation wait."""
+    return bool(episode and episode.get('active') and policy.get('pauseWhenUnmetered') is True
+                and any(e['kind'] == 'reset_confirmation_required' for e in episode['events']))
+
+
+def observation_failed(previous, policy):
+    """Raise the fallback pause unless the episode already has a valid one."""
     state = copy.deepcopy(previous)
     episode = state.get('episode')
     events = []
-    if (episode and episode.get('active') and policy.get('pauseWhenUnmetered') is True
-            and any(e['kind'] == 'reset_confirmation_required' for e in episode['events'])):
+    if fallback_applies(episode, policy):
         emit(episode, events, 'foreman_pause_required', 'observation_failed_during_confirmed_exhaustion')
     return state, events
 
@@ -120,13 +125,11 @@ def observation_failed(previous, policy):
 def pause_due_after_failed_read(state, policy):
     """Return the pause that a failed-read poll may still deliver, or None.
 
-    Same conditions as raising the fallback pause, whatever this pause's reason,
-    plus quota last known to be used up. Only recipients never attempted are due.
+    The pause's reason does not matter, but quota must be last known to be used
+    up. Only recipients never attempted are due.
     """
     episode = state.get('episode')
-    if (not episode or not episode.get('active') or policy.get('pauseWhenUnmetered') is not True
-            or not any(e['kind'] == 'reset_confirmation_required' for e in episode['events'])
-            or last_allowance(state) != 'exhausted'):
+    if not fallback_applies(episode, policy) or last_allowance(state) != 'exhausted':
         return None
     return next((e for e in episode['events'] if e['kind'] == 'foreman_pause_required'
                  and not e.get('invalidated')

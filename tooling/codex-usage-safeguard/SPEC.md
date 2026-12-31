@@ -216,6 +216,7 @@ whatever the last readable quota value was. An unsent pause, whatever its reason
 is retried on each later failed-read poll while all of these hold:
 
 - The episode is active and the pause is not invalidated.
+- The saved state and episode belong to the account being read.
 - `pauseWhenUnmetered` is on, with its recorded approval.
 - The episode has a `reset_confirmation_required` event.
 - The last reading in the episode whose quota value could be read was exhausted.
@@ -233,11 +234,18 @@ otherwise sends nothing.
 The parent notification keeps the existing confirmation coalescing. The fallback
 admits no separate send for other pending events, and an episode with no
 `reset_confirmation_required` event waits for a successful exhausted reading. The
-account identity check before each send still applies.
+account identity check before each send still applies. Saved state from another
+account, such as one pinned earlier, neither raises nor sends a pause. When main
+and Daybreak are the same account, only Daybreak's episode is used.
 
-When a failed-read poll has a pause to deliver, that account's `fallbackDelivery`
-health is `submitted` if the Foreman's receipt is submitted, even when the parent
-or unrelated events remain unsent. Otherwise it is `unconfirmed`.
+A send with an unknown outcome closes the connections, so the other account's
+pause waits unsent for the next poll.
+
+When a failed-read poll has a pause due to either recipient, that account's
+`fallbackDelivery` health is `submitted` if the Foreman's receipt is submitted,
+even when the parent or unrelated events remain unsent, and `unconfirmed`
+otherwise. It is also `unconfirmed` if the saved state cannot be read, and absent
+when nothing is due.
 
 ## Acceptance and installation
 

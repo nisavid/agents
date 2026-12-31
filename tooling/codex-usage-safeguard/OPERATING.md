@@ -205,10 +205,10 @@ parent is unreadable. An unavailable recipient remains unsent without an
 `attempting` or uncertain receipt. A real send with unknown outcome retains its
 original reconciliation requirement, even if another destination later works.
 `status` reports persistent delivery mode, observation freshness and per-recipient
-availability separately. After a failed read with a pause to deliver, the account's
-`fallbackDelivery` is `submitted` once the Foreman's receipt is submitted, even if
-the parent or unrelated events are still unsent; otherwise it is `unconfirmed`. A
-healthy systemd process alone is not acceptance.
+availability separately. After a failed read, `fallbackDelivery: submitted` means the
+pause was sent to the Foreman, not that work stopped; on `unconfirmed`, do not assume
+the Foreman has it. See [SPEC.md](SPEC.md#delivery-after-a-failed-read). A healthy
+systemd process alone is not acceptance.
 
 Failed checks keep bounded `lastFailures` in each recipient's health: category,
 stage, numeric RPC code and recipient role when available. Raw error text and
@@ -249,16 +249,10 @@ both locks, then verify the exact owner/Foreman/parent route before restarting.
 
 Ordinary new sends require a successful exhausted core-window reading from the
 current observer poll. Retained `lastSample`, activation preflight, and earlier
-successful polls cannot supply that evidence after a failed read. The exception is
-the separately approved observation-failure fallback. During an existing
-reset-confirmation wait it can send a pause and its parent status notification,
-including the existing confirmation coalescing, and retry either one if it was
-never attempted. A retry does not depend on the pause's reason, but the last
-readable quota value in the episode must be exhausted: a restored reading ends the
-retries until quota is used up again, and an unreadable one changes nothing. An
-episode with no `reset_confirmation_required` event waits for a successful
-exhausted reading. The exception does not admit separate sends for other pending
-events. Submitted and uncertain receipts retain their no-replay rules.
+successful polls cannot supply that evidence after a failed read. The only exception,
+the separately approved observation-failure fallback, is defined in
+[Delivery after a failed read](SPEC.md#delivery-after-a-failed-read). Submitted and
+uncertain receipts retain their no-replay rules.
 
 A Daybreak no-reset pause is conditional on Daybreak still being the default
 main account. Dispatch checks that identity before each unsent recipient. A

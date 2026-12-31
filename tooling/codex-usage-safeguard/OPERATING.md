@@ -310,10 +310,11 @@ Foreman holds or redeem quota resets.
 Changing the pinned Daybreak account is not supported yet. The old account's
 `daybreak.json` stays in place, so every reading of the new account ID is rejected
 with `state_account_mismatch` and no pause is raised for it. If the new account is
-also main's account, main is not checked either. If `status` shows that reason, treat
-the account as unprotected: record maintenance, restore the pin whose account ID
-matches `accountId` in `daybreak.json`, and restart the observer. Delivery then needs
-a new activation. Do not delete or move the ledger; it holds receipts.
+also main's account, main's successful readings are not checked either. If `status`
+shows that reason, treat the account as unprotected: record maintenance, restore the
+pin whose account ID matches `accountId` in `daybreak.json`, and restart the observer.
+Delivery then needs a new activation. Do not delete or move the ledger; it holds
+receipts.
 
 ## Confirm a reset and release a hold
 

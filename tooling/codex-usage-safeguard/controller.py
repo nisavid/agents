@@ -61,6 +61,17 @@ def ledger_belongs_to(state, account):
         not episode or identity_of(episode) == identity_of(account))
 
 
+def daybreak_retries_for(account, config, state_dir):
+    """Daybreak retries for main's account only from a readable ledger of that account."""
+    daybreak = next(a for a in config['accounts'] if a['name'] == 'daybreak')
+    if identity_of(account) != identity_of(daybreak):
+        return False
+    try:
+        return ledger_belongs_to(json.loads((state_dir / 'daybreak.json').read_text()), daybreak)
+    except Exception:
+        return False
+
+
 def connection_lost(error):
     """After an uncertain send, no other message may use the same connection."""
     return isinstance(error, RuntimeError) and 'delivery_outcome_unknown' in str(error).split(';')
@@ -390,15 +401,15 @@ def run(config, state_dir, *, once=False, observe_only=False):
                                         selected = json.loads((state_dir / 'main-selection.json').read_text())
                                         account = {**configured, 'email': selected['email'], 'accountId': selected['accountId'],
                                                    'identityGeneration': selected['generation']}
-                                        # Daybreak owns the episode of an account that both name.
-                                        daybreak = next(a for a in config['accounts'] if a['name'] == 'daybreak')
-                                        if identity_of(account) == identity_of(daybreak):
-                                            continue
                                     if not ledger_belongs_to(retained, account):
                                         continue
                                     retained, new_events = observation_failed(retained, config['policy'])
-                                    pause = (new_events[0] if new_events else
-                                             pause_due_after_failed_read(retained, config['policy']))
+                                    if new_events:
+                                        pause = new_events[0]
+                                    # Only a retry is left to Daybreak; a new pause never waits for it.
+                                    elif not (configured.get('dynamicDefault') and
+                                              daybreak_retries_for(account, config, state_dir)):
+                                        pause = pause_due_after_failed_read(retained, config['policy'])
                                     if not pause:
                                         continue
                                     if configured.get('dynamicDefault') and default_identity() != identity_of(account):

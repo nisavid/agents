@@ -397,22 +397,26 @@ class UnsentFallbackPauseTests(TransportFixture):
                 lost.append(target); raise TimeoutError('fixture_reply_lost')
         return lossy
 
-    def polls_after_mains_first_foreman_send_fails(self, reading, *, process_dies):
-        """Three polls over real bridge processes; both accounts already have an unsent pause."""
+    def polls_over_bridge_processes(self, reading, *, process_dies=False, dies_idle=False):
+        """Three polls over real bridge processes; both accounts already have an unsent pause.
+
+        The Foreman's process dies during main's send or idle just before it, or main's reply is lost.
+        """
         self.leave_both_accounts_with_an_unsent_pause()
         self.other_reading = reading
         self.now += 301  # The outage's retry wait is over.
         self.poll_seconds = 5  # Within the minute in which a verified connection is reused unchecked.
         script = self.root / 'bridge_server.py'
-        script.write_text(f'HOLD_FIRST_SEND = {not process_dies}\n' + BRIDGE_SERVER)
+        script.write_text(f'HOLD_FIRST_SEND = {not (process_dies or dies_idle)}\n' + BRIDGE_SERVER)
         calls = self.calls; bridges = []; failed = []
+        def kill(bridge):
+            bridge.proc.kill()
+            os.waitid(os.P_PID, bridge.proc.pid, os.WEXITED | os.WNOWAIT)  # Dead, but not yet reaped.
         class ProcessBridge(NativeBridge):
             def send(self, target, prompt):
                 fail = target == 'fixture-foreman' and not failed
                 if fail: failed.append(self)
-                if fail and process_dies:
-                    self.proc.kill()
-                    os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOWAIT)  # Dead, but not yet reaped.
+                if fail and process_dies: kill(self)
                 if fail and not process_dies:
                     with patch('native_bridge.select', SimpleNamespace(select=lambda *args: ([], [], []))):
                         super().send(target, prompt)
@@ -423,8 +427,15 @@ class UnsentFallbackPauseTests(TransportFixture):
                                           'nativeBridgeScript': str(script)}, route['pipe']))
             self.addCleanup(bridges[-1].proc.wait); self.addCleanup(bridges[-1].proc.kill)
             return bridges[-1]
+        class ProcessTransport(Transport):
+            def connection(self):
+                super().connection()
+                if dies_idle and not failed:
+                    failed.append(self.destinations['foreman'].bridge); kill(failed[0])
+                return self
         def manager(config):
-            return Transport(self.root, config, factory=start, notifier=self.alerts.append, clock=lambda: self.now)
+            return ProcessTransport(self.root, config, factory=start, notifier=self.alerts.append,
+                                    clock=lambda: self.now)
         step = (self.UP, reading and self.reading(100))
         with patch.object(self, 'manager', manager):
             polls = self.polls(step, step, step)
@@ -433,11 +444,11 @@ class UnsentFallbackPauseTests(TransportFixture):
             self.assertIsNotNone(bridge.proc.returncode)
             self.assertTrue(bridge.proc.stdin.closed and bridge.proc.stdout.closed)
         main = json.loads((self.root / 'main.json').read_text())['episode']['events'][-1]
-        self.assertEqual(main['deliveries']['foreman']['status'], 'outcome_unknown')
+        self.assertEqual(main['deliveries']['foreman']['status'], 'submitted' if dies_idle else 'outcome_unknown')
         return *polls, len(bridges)
 
     def test_dead_bridge_process_on_a_failed_read_holds_only_its_recipient_until_the_next_poll(self):
-        first, second, third, processes = self.polls_after_mains_first_foreman_send_fails(None, process_dies=True)
+        first, second, third, processes = self.polls_over_bridge_processes(None, process_dies=True)
         self.assertEqual(first['sent'], ['fixture-parent', 'fixture-parent'])  # One notice for each account.
         self.assertEqual(set(first['pause']['deliveries']), {'parent'})
         self.assertEqual(first['health']['fallbackDelivery'], 'unconfirmed')
@@ -446,15 +457,24 @@ class UnsentFallbackPauseTests(TransportFixture):
         self.assertEqual(third['sent'], [])
         self.assertEqual(processes, 3)  # Only the Foreman's connection was replaced.
 
+    def test_bridge_process_that_died_idle_leaves_every_foreman_pause_unsent_until_the_next_poll(self):
+        first, second, third, processes = self.polls_over_bridge_processes(None, dies_idle=True)
+        self.assertEqual(first['sent'], ['fixture-parent', 'fixture-parent'])
+        self.assertEqual(set(first['pause']['deliveries']), {'parent'})
+        self.assertEqual(second['sent'], ['fixture-foreman', 'fixture-foreman'])  # One pause for each account.
+        self.assertEqual(second['pause']['deliveries']['foreman']['status'], 'submitted')
+        self.assertEqual(third['sent'], [])
+        self.assertEqual(processes, 3)
+
     def test_dead_bridge_process_on_a_successful_read_leaves_the_other_pause_for_the_next_poll(self):
-        first, second, third, _ = self.polls_after_mains_first_foreman_send_fails(sample(100), process_dies=True)
+        first, second, third, _ = self.polls_over_bridge_processes(sample(100), process_dies=True)
         self.assertEqual(self.receipts(first), {})
         self.assertEqual(second['sent'].count('fixture-foreman'), 1)
         self.assertEqual(second['pause']['deliveries']['foreman']['status'], 'submitted')
         self.assertEqual(third['sent'], [])
 
     def test_lost_reply_on_a_failed_read_does_not_hold_the_other_pause(self):
-        first, second, third, processes = self.polls_after_mains_first_foreman_send_fails(None, process_dies=False)
+        first, second, third, processes = self.polls_over_bridge_processes(None)
         self.assertEqual(first['sent'], ['fixture-parent', 'fixture-foreman', 'fixture-parent'])
         self.assertEqual({k: d['status'] for k, d in first['pause']['deliveries'].items()},
                          {'foreman': 'submitted', 'parent': 'submitted'})

@@ -1,5 +1,6 @@
 """Drive JSONL MCP through a fixture subprocess, never an installed app socket."""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -149,6 +150,14 @@ time.sleep(600)
                 with self.assertRaises(error): bridge.call('read_thread', {})
                 self.assertIsNone(bridge.proc.poll())
                 self.assertTrue(bridge.exited)
+
+    def test_idle_process_that_died_counts_as_ended_before_any_call(self):
+        bridge = self.error_bridge({})
+        self.assertFalse(bridge.exited)
+        bridge.proc.kill()
+        os.waitid(os.P_PID, bridge.proc.pid, os.WEXITED | os.WNOWAIT)  # Dead, but not yet reaped.
+        self.assertIsNone(bridge.proc.returncode)
+        self.assertTrue(bridge.exited)
 
     def test_registration_and_exact_targets_survive_stdio_adapter(self):
         with tempfile.TemporaryDirectory() as name:

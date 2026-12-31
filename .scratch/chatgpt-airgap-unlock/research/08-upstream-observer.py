@@ -13,6 +13,7 @@ import re
 import socketserver
 import sys
 from http.server import BaseHTTPRequestHandler
+from typing import Any
 
 
 LISTEN_PORT = int(sys.argv[1])
@@ -24,14 +25,62 @@ FORBIDDEN_INBOUND_AUTH = f"Bearer {os.environ['FORBIDDEN_INBOUND_TOKEN']}"
 HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 HEADER_VALUE_RE = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
 CONTENT_LENGTH_RE = re.compile(r"[0-9]+")
+MAX_CONTENT_LENGTH = 64 * 1024 * 1024
+MAX_CONTENT_LENGTH_DIGITS = 16
 HOP_BY_HOP_RESPONSE_HEADERS = frozenset({"connection", "transfer-encoding", "content-length"})
 HEADER_PARSE_DEFECTS = (
     email.errors.MissingHeaderBodySeparatorDefect,
     email.errors.FirstHeaderLineIsContinuationDefect,
     email.errors.InvalidHeaderDefect,
     email.errors.MisplacedEnvelopeHeaderDefect,
-    email.errors.MalformedHeaderDefect,
 )
+
+
+class BareCRHeaderError(Exception):
+    """Raised when a raw HTTP header line contains a CR outside its final CRLF."""
+
+
+def line_has_bare_cr(line: bytes, limit: int | None = None) -> bool:
+    if line.endswith(b"\r\n"):
+        return b"\r" in line[:-2]
+    if limit is not None and limit > 0 and len(line) == limit and not line.endswith(b"\n"):
+        return b"\r" in line[:-1]
+    return b"\r" in line
+
+
+class RejectBareCRFile:
+    """Wrap a binary stream to reject any bare CR in lines read via readline()."""
+
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+
+    def readline(self, size: int | None = -1) -> bytes:
+        line = self._raw.readline() if size is None else self._raw.readline(size)
+        if line_has_bare_cr(line, size):
+            raise BareCRHeaderError("bare CR in raw HTTP header line")
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
+class StrictHTTPResponse(http.client.HTTPResponse):
+    def begin(self) -> None:
+        if self.headers is not None or self.fp is None:
+            super().begin()
+            return
+        raw_fp = self.fp
+        reader = RejectBareCRFile(raw_fp)
+        self.fp = reader
+        try:
+            super().begin()
+        finally:
+            if self.fp is reader:
+                self.fp = raw_fp
+
+
+class StrictHTTPConnection(http.client.HTTPConnection):
+    response_class = StrictHTTPResponse
 
 
 def is_valid_header(name: str, value: str) -> bool:
@@ -41,9 +90,7 @@ def is_valid_header(name: str, value: str) -> bool:
     )
 
 
-def has_header_parse_defect(headers: object) -> bool:
-    if not isinstance(headers, email.message.Message):
-        return False
+def has_header_parse_defect(headers: email.message.Message) -> bool:
     if headers.get_unixfrom() is not None:
         return True
     return any(isinstance(defect, HEADER_PARSE_DEFECTS) for defect in headers.defects)
@@ -59,11 +106,31 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def _send_rejection(self, status: int) -> None:
+        if getattr(self, "request_version", "HTTP/0.9") == "HTTP/0.9":
+            self.request_version = self.protocol_version
         self.send_response(status)
         self.send_header("Connection", "close")
         self.send_header("Content-Length", "0")
         self.end_headers()
         self.close_connection = True
+
+    def parse_request(self) -> bool:
+        if line_has_bare_cr(self.raw_requestline):
+            self.command = ""
+            self.requestline = ""
+            self._send_rejection(400)
+            return False
+        raw_rfile = self.rfile
+        reader = RejectBareCRFile(raw_rfile)
+        self.rfile = reader
+        try:
+            return super().parse_request()
+        except BareCRHeaderError:
+            self._send_rejection(400)
+            return False
+        finally:
+            if self.rfile is reader:
+                self.rfile = raw_rfile
 
     def _validate_request_headers(self) -> int | None:
         if has_header_parse_defect(self.headers):
@@ -80,10 +147,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_rejection(400)
                 return None
             if lower_name == "content-length":
-                if content_length is not None or CONTENT_LENGTH_RE.fullmatch(value) is None:
+                if (
+                    content_length is not None
+                    or len(value) > MAX_CONTENT_LENGTH_DIGITS
+                    or CONTENT_LENGTH_RE.fullmatch(value) is None
+                ):
                     self._send_rejection(400)
                     return None
                 content_length = int(value)
+                if content_length > MAX_CONTENT_LENGTH:
+                    self._send_rejection(400)
+                    return None
             elif lower_name == "authorization":
                 authorization_count += 1
                 if authorization_count > 1:
@@ -117,10 +191,14 @@ class Handler(BaseHTTPRequestHandler):
         }
         if body is not None:
             forwarded_headers["Content-Length"] = str(len(body))
-        connection = http.client.HTTPConnection("127.0.0.1", TARGET_PORT, timeout=180)
+        connection = StrictHTTPConnection("127.0.0.1", TARGET_PORT, timeout=180)
         try:
             connection.request(self.command, self.path, body=body, headers=forwarded_headers)
-            response = connection.getresponse()
+            try:
+                response = connection.getresponse()
+            except BareCRHeaderError:
+                self._send_rejection(502)
+                return
             if has_header_parse_defect(response.headers):
                 self._send_rejection(502)
                 return
@@ -133,6 +211,7 @@ class Handler(BaseHTTPRequestHandler):
                     relayed_headers.append((name, value))
             self.send_response(response.status)
             for name, value in relayed_headers:
+                # CodeQL recognizes these two .replace calls as the header-injection sanitizer.
                 safe_name = name.replace("\r", "").replace("\n", "")
                 safe_value = value.replace("\r", "").replace("\n", "")
                 self.send_header(safe_name, safe_value)

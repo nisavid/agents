@@ -11,6 +11,7 @@ import collections
 import datetime as dt
 import json
 import os
+import re
 import stat
 import sys
 import unicodedata
@@ -24,12 +25,8 @@ except ImportError:
 # 1 is left unused: Python exits 1 when a script fails, which is not an answer.
 FOUND, WRONG_USE, CANT_TELL, NOTHING = 0, 2, 3, 4
 
-# A time window is read from near the end of a plain file. Rows aren't in strict
-# time order, so one old row proves nothing: the search for a starting point goes
-# back until TAIL_RUN rows in a row are older than the window's start by more
-# than MARGIN. It assumes no row before such a run is inside the window.
-TAIL_BYTES = 1 << 20
-TAIL_RUN = 50
+# Rows aren't in strict time order, so a row's neighbours rule a timeless row out
+# of a time window only when they are more than this far outside it.
 MARGIN = dt.timedelta(minutes=5)
 
 # Texts the app writes itself but may record as typed. Not a complete list.
@@ -42,7 +39,8 @@ APP_TEXTS = frozenset({
 
 WHO = {
     "typed": "person", "queued": "person", "answer": "person",
-    "peer": "peer", "agent-task": "peer",
+    "declined": "person",
+    "peer": "peer", "agent-task": "peer", "coordinator": "peer",
     "app-task": "app", "app-meta": "app", "app-text": "app",
     "app-turnOrigin": "app",
     "summary": "summary",
@@ -54,19 +52,27 @@ APP_MARKED = ("app-task", "app-meta", "app-turnOrigin")
 APP_TURNS = ("host_synthetic", "auto_continuation")
 MESSAGE_BLOCKS = ("text", "image")
 
-# What the app records when it, not a person, refuses a tool call.
+# What the app records beside a denied tool call. These values and the wordings
+# below were read from Claude Code 2.1.358 and never seen in a real row.
+PERSON_DENIAL = "user-rejected"
+APP_DENIALS = ("automode-blocked", "automode-parsing-error",
+               "automode-unavailable", "permission-rule")
 APP_DECISION_SOURCES = ("config", "hook")
-APP_DENIALS = ("automode-blocked", "automode-unavailable", "permission-rule")
-# How a result may start when a person declined the call. No real record of that
-# was available to confirm these, so a match only ever means "can't tell".
-REJECTIONS = (
+TYPED_MARKER = re.compile("user said:", re.IGNORECASE)
+NO_REPLY = "STOP what you are doing and wait for the user to tell you how to proceed."
+# On a row that doesn't say who denied the call, an error result holding any of
+# these may be a person's decline.
+DECLINE_MARKERS = (
+    "user said:",
+    "tool use was rejected",
+    "wait for the user to tell you how to proceed",
+    "plan that was rejected by the user",
     "The user doesn't want to proceed with this tool use",
     "The user doesn't want to take this action right now",
     "User rejected tool use",
 )
-
-# Queue operations that take one entry out. "enqueue" puts one in.
-QUEUE_REMOVALS = ("dequeue", "remove")
+# Calls a person answers, so that any failure of one may be a decline.
+DECLINE_CALLS = ("ExitPlanMode", "AskUserQuestion")
 
 # Row types that never record a delivered message. Some hold text, such as a
 # copy of what was sent to the model, but none says who sent anything. Any type
@@ -141,27 +147,33 @@ def readable(content) -> bool:
         for block in content)
 
 
-def classify_sender(origin: str | None, row: dict, content, meta) -> Said | Doubt:
+def classify_sender(origin: str | None, row: dict, content, meta,
+                    root: str | None) -> Said | Doubt:
     """Say who sent a message, from what the app recorded beside it."""
     text = text_of(content)
+    # The app's own wording names the sender only when it is the whole message.
+    single = isinstance(content, str) or (isinstance(content, list) and len(content) == 1)
     if origin == "peer":
         item = said("peer", text)
+    elif origin == "coordinator":
+        item = said("coordinator", text)
     elif origin == "task-notification":
         item = said("app-task", text)
     elif origin not in (None, "human"):
         return Doubt(f"a message of unknown origin {origin!r:.60}")
     elif meta:
         item = said("app-meta", text)
-    elif text.strip() in APP_TEXTS:
+    elif single and text.strip() in APP_TEXTS:
         item = said("app-text", text)
     elif origin == "human":
         item = said("typed", text)
     elif row.get("turnOrigin") in APP_TURNS:
         item = said("app-turnOrigin", text)
-    elif text.startswith("<local-command-stdout>"):
-        return said("app-text", text)
+    elif single and text.startswith("<local-command-stdout>"):
+        item = said("app-text", text)
     elif (row.get("isSidechain") is True and isinstance(row.get("agentId"), str)
-          and "brief" in row):
+          and "brief" in row and "parentUuid" in row
+          and row["parentUuid"] in (None, root)):
         item = said("agent-task", text)  # a subagent's opening instructions
     else:
         return Doubt("a message with no recorded origin")
@@ -203,53 +215,81 @@ def card_answer(outcome: dict) -> list[Said | Doubt]:
     return [Doubt("a question card result holds no answer", False)]
 
 
-def looks_declined(row: dict, block: dict) -> bool:
-    """Whether a person may have refused this call, perhaps saying why."""
-    decision = row.get("permissionDecision")
-    if (isinstance(decision, dict) and decision.get("decision") == "reject"
-            and decision.get("source") not in APP_DECISION_SOURCES):
-        return True
-    if row.get("toolDenialKind") not in (None, *APP_DENIALS):
-        return True
-    if not block.get("is_error"):
-        return False
-    outcome = row.get("toolUseResult")
-    recorded = outcome.removeprefix("Error: ") if isinstance(outcome, str) else ""
-    return any(start.startswith(REJECTIONS)
-               for start in (text_of(block.get("content")), recorded))
-
-
 def call_name(block: dict, calls: dict):
     """The name of the tool whose call a result belongs to, or None."""
     call_id = block.get("tool_use_id")
     return calls.get(call_id) if isinstance(call_id, str) else None
 
 
+def result_texts(row: dict, block: dict) -> list[str]:
+    """A result's text as the model saw it, and as the row recorded it."""
+    outcome = row.get("toolUseResult")
+    return [text_of(block.get("content")), outcome if isinstance(outcome, str) else ""]
+
+
+def denied_call(row: dict, block: dict) -> list[Said | Doubt]:
+    """Read a result on a row that says what denied the call."""
+    kind = row["toolDenialKind"]
+    if kind in APP_DENIALS:
+        return []
+    if kind != PERSON_DENIAL:
+        return [Doubt("a tool call was denied for a cause the reader can't tell "
+                      f"({kind!r:.60})", False)]
+    texts = result_texts(row, block)
+    for text in texts:
+        if match := TYPED_MARKER.search(text):
+            return [said("declined", text[match.end():].strip())]
+    found = [said("declined", "")]
+    if not any(NO_REPLY in text for text in texts):
+        found.append(Doubt("a declined call has wording the reader doesn't know, "
+                           "so a typed reply may be missed", False))
+    return found
+
+
+def looks_declined(row: dict, block: dict, name) -> bool:
+    """Whether a person may have refused a call that no denial kind explains."""
+    decision = row.get("permissionDecision")
+    if (isinstance(decision, dict) and decision.get("decision") == "reject"
+            and decision.get("source") not in APP_DECISION_SOURCES):
+        return True
+    if not block.get("is_error"):
+        return False
+    if name is None or name in DECLINE_CALLS:
+        return True
+    return any(marker.lower() in text.lower()
+               for text in result_texts(row, block) for marker in DECLINE_MARKERS)
+
+
 def classify_result(row: dict, block: dict, calls: dict) -> list[Said | Doubt]:
-    """A tool result is a message only if it answers an AskUserQuestion call."""
-    if looks_declined(row, block):  # before the lookup: the call may be missing
+    """A tool result is a message if it answers a question card or is declined."""
+    if "toolDenialKind" in row:  # the app's own record decides
+        return denied_call(row, block)
+    name = call_name(block, calls)
+    if looks_declined(row, block, name):
         return [Doubt("a tool call looks declined by a person, "
                       "and words typed then aren't read", False)]
     outcome = row.get("toolUseResult")
     card = isinstance(outcome, dict) and ("questions" in outcome or "answers" in outcome)
-    name = call_name(block, calls)
     if name is None:
         if card or ANSWER_PHRASE in text_of(block.get("content")):
             return [Doubt(MISSING_CALL, False)]
         return []
     if name != "AskUserQuestion":
         return []
-    if block.get("is_error") or not card:
+    if not card:
         return [Doubt("a question card ended with no answer record", False)]
     if outcome.get("afkTimeoutMs") is not None:
         return [Doubt("a question card closed by itself, so who chose isn't recorded", False)]
     return card_answer(outcome)
 
 
-def result_blocks(row: dict) -> tuple[list, list]:
-    """Split a row's content blocks into tool results and the rest."""
+def content_of(row: dict):
     message = row.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
+    return message.get("content") if isinstance(message, dict) else None
+
+
+def result_blocks(content) -> tuple[list, list]:
+    """Split a message's content blocks into tool results and the rest."""
     results, rest = [], []
     for block in content if isinstance(content, list) else []:
         is_result = isinstance(block, dict) and block.get("type") == "tool_result"
@@ -257,28 +297,29 @@ def result_blocks(row: dict) -> tuple[list, list]:
     return results, rest
 
 
-def classify_user(row: dict, calls: dict) -> list[Said | Doubt]:
-    message = row.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
+def classify_user(row: dict, calls: dict, root: str | None) -> list[Said | Doubt]:
+    content = content_of(row)
     if row.get("isCompactSummary"):
         return [said("summary", text_of(content))]
     origin = origin_kind(row.get("origin"))
-    results, rest = result_blocks(row)
+    results, rest = result_blocks(content)
     if not results:
-        return [classify_sender(origin, row, content, row.get("isMeta"))]
+        return [classify_sender(origin, row, content, row.get("isMeta"), root)]
     found = [item for b in results for item in classify_result(row, b, calls)]
     if rest:
-        found.append(classify_sender(origin, row, rest, row.get("isMeta")))
+        found.append(classify_sender(origin, row, rest, row.get("isMeta"), root))
     elif not found and origin not in (None, "task-notification"):
         found.append(Doubt(f"a tool result that names a sender, {origin!r:.60}"))
     return found
 
 
-def classify_attachment(row: dict) -> list[Said | Doubt]:
+def classify_attachment(row: dict, root: str | None) -> list[Said | Doubt]:
     attachment = row.get("attachment")
     if not isinstance(attachment, dict):
         return [Doubt("an attachment row with no attachment")]
-    origin = attachment.get("origin", row.get("origin"))
+    origin = attachment.get("origin")
+    if origin is None:
+        origin = row.get("origin")
     kind = attachment.get("type")
     if kind != "queued_command":
         if origin is not None or "prompt" in attachment:
@@ -290,27 +331,24 @@ def classify_attachment(row: dict) -> list[Said | Doubt]:
     if origin is None and attachment.get("commandMode") == "task-notification":
         origin = "task-notification"
     meta = row.get("isMeta") or attachment.get("isMeta")
-    item = classify_sender(origin, row, attachment.get("prompt"), meta)
+    item = classify_sender(origin, row, attachment.get("prompt"), meta, root)
     if isinstance(item, Said) and item.kind == "typed":
         item = item._replace(kind="queued")
     return [item]
 
 
-def has_result_without_call(row: dict, calls: dict) -> bool:
-    return row.get("type") == "user" and any(
-        call_name(block, calls) is None for block in result_blocks(row)[0])
-
-
-def classify(row: dict, calls: dict) -> list[Said | Doubt]:
+def classify(row: dict, calls: dict, root: str | None) -> list[Said | Doubt]:
     """Return the messages and doubts in one row, and note any tool calls."""
     kind = row.get("type")
     if kind == "user":
-        return classify_user(row, calls)
+        return classify_user(row, calls, root)
     if kind == "attachment":
-        return classify_attachment(row)
+        return classify_attachment(row, root)
+    if kind == "system" and row.get("subtype") == "local_command":
+        origin = origin_kind(row.get("origin"))
+        return [classify_sender(origin, row, row.get("content"), row.get("isMeta"), root)]
     if kind == "assistant":
-        message = row.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
+        content = content_of(row)
         for block in content if isinstance(content, list) else []:
             if isinstance(block, dict) and block.get("type") == "tool_use":
                 if isinstance(block.get("id"), str):
@@ -320,6 +358,18 @@ def classify(row: dict, calls: dict) -> list[Said | Doubt]:
     if origin_kind(row.get("origin")) in (None, "task-notification"):
         return []
     return [Doubt(f"a {kind} row that names a sender")]
+
+
+def delivered_text(row: dict) -> str | None:
+    """The text of a row that can deliver a queued message, or None."""
+    # A compaction summary can quote a message that never arrived.
+    if row.get("type") == "user" and not row.get("isCompactSummary"):
+        return text_of(content_of(row))
+    attachment = row.get("attachment")
+    if (row.get("type") == "attachment" and isinstance(attachment, dict)
+            and attachment.get("type") == "queued_command"):
+        return text_of(attachment.get("prompt"))
+    return None
 
 
 def parse_time(value) -> dt.datetime | None:
@@ -353,11 +403,11 @@ class Scan:
         self.calls = {}
         self.sessions = set()
         self.rows = self.unparsed = self.unknown = 0
-        self.from_near_end = self.failed = self.orphaned = False
+        self.failed = False
+        self.root = None  # uuid of the first row that says it has no parent
         self.previous = self.latest = None  # last and latest time seen
         self.unplaced = []  # doubts from rows that have no time
-        self.pending = 0  # entries in the message queue
-        self.waiting = []  # (text, record) of those that may still be in it
+        self.unsettled = []  # (queued text, record) no later message has held
 
     def doubt(self, reason: str, record: str | None = None) -> None:
         where = f"{record} in {self.name}" if record else self.name
@@ -384,39 +434,24 @@ class Scan:
         return not (when and ((self.query.since and when < self.query.since)
                               or (self.query.until and when > self.query.until)))
 
-    def queue(self, row: dict, when: dt.datetime | None, record: str) -> list[Doubt]:
-        """Follow the message queue. No entry has an id, so count them."""
-        operation, content = row.get("operation"), row.get("content")
-        if operation == "enqueue":
-            self.pending += 1
-            if content and self.wanted(row.get("sessionId"), when):
-                self.waiting.append((content, record))
-        elif operation in QUEUE_REMOVALS:
-            self.pending = max(0, self.pending - 1)  # a file can start mid-queue
-            texts = [text for text, _ in self.waiting]
-            if content is not None and content in texts:
-                del self.waiting[texts.index(content)]
-            if not self.pending:
-                self.waiting.clear()
-        else:
-            return [Doubt(f"a queue operation of unknown name {operation!r:.60}")]
-        return []
+    def enqueue(self, row: dict, when: dt.datetime | None, record: str) -> None:
+        """Hold a queued text until a later message is seen to contain it."""
+        content = row.get("content")
+        if content in (None, "") or not self.wanted(row.get("sessionId"), when):
+            return
+        if not readable(content):
+            self.doubt("queued content the reader can't read", record)
+        elif text := text_of(content).strip():
+            self.unsettled.append((text, record))
 
-    def follow_queue(self, handle, end: int) -> None:
-        """Count the queue up to where a near-end read starts."""
-        handle.seek(0)
-        offset = 0
-        while offset < end and (line := handle.readline()):
-            if b"queue-operation" in line:
-                row = parse_row(line)
-                if row and row.get("type") == "queue-operation":
-                    self.queue(row, parse_time(row.get("timestamp")), f"byte:{offset}")
-            offset += len(line)
+    def settle(self, row: dict) -> None:
+        if self.unsettled and (text := delivered_text(row)) is not None:
+            self.unsettled = [entry for entry in self.unsettled if entry[0] not in text]
 
     def finish(self) -> None:
         self.place(None)
-        for _, record in self.waiting[:self.pending]:
-            self.doubt("a queued message has no recorded delivery or removal", record)
+        for _, record in self.unsettled:
+            self.doubt("queued text appears in no later message", record)
 
     def take(self, line: bytes, offset: int) -> None:
         if not line.strip():
@@ -439,13 +474,15 @@ class Scan:
         uuid = row.get("uuid")
         uuid = uuid if isinstance(uuid, str) and uuid else None
         record = uuid or f"byte:{offset}"
-        items = classify(row, self.calls)
-        if row.get("type") == "queue-operation":
-            items += self.queue(row, when, record)
+        if self.root is None and "parentUuid" in row and row["parentUuid"] is None:
+            self.root = uuid
+        items = classify(row, self.calls, self.root)
+        self.settle(row)  # rows outside the filters deliver messages too
+        if row.get("type") == "queue-operation" and row.get("operation") == "enqueue":
+            self.enqueue(row, when, record)
         self.unknown += any(isinstance(i, Doubt) and i.unknown_kind for i in items)
         if not self.wanted(session, when):
             return
-        self.orphaned |= has_result_without_call(row, self.calls)
         for item in items:
             reason = item.reason if isinstance(item, Doubt) else None
             if reason is None and WHO[item.kind] not in self.query.who:
@@ -462,32 +499,11 @@ class Scan:
             else:
                 self.doubt(reason, record)
 
-    def feed(self, handle, offset: int) -> None:
-        self.from_near_end = offset > 0
+    def feed(self, handle) -> None:
+        offset = 0
         for line in handle:
             self.take(line, offset)
             offset += len(line)
-
-
-def find_start(handle, size: int, since: dt.datetime) -> int:
-    """Find an offset after which every row that matters to the window lies."""
-    span = TAIL_BYTES
-    while span < size:
-        handle.seek(size - span - 1)
-        handle.readline()
-        start = handle.tell()
-        older = 0
-        for line in iter(handle.readline, b""):
-            when = parse_time((parse_row(line) or {}).get("timestamp"))
-            if when is None:
-                continue
-            if since - when <= MARGIN:
-                break
-            older += 1
-            if older == TAIL_RUN:
-                return start
-        span *= 4
-    return 0
 
 
 def read_file(path: str, query: argparse.Namespace) -> Scan:
@@ -497,25 +513,13 @@ def read_file(path: str, query: argparse.Namespace) -> Scan:
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):
             raise OSError("not a regular file")  # opening a pipe would hang
-        if not path.endswith(".zst"):
-            with open(path, "rb") as handle:
-                start = 0
-                if query.since:
-                    size = os.fstat(handle.fileno()).st_size
-                    start = find_start(handle, size, query.since)
-                scan.follow_queue(handle, start)
-                handle.seek(start)
-                scan.feed(handle, start)
-                if start and scan.orphaned:
-                    scan = Scan(query, name)  # the call is earlier in the file
-                    handle.seek(0)
-                    scan.feed(handle, 0)
-        elif zstd:
-            with zstd.open(path, "rb") as handle:
-                scan.feed(handle, 0)
-        else:
+        packed = path.endswith(".zst")
+        if packed and zstd is None:
             scan.failed = True
             scan.doubt("a .zst file can be read only with Python 3.14 or later")
+        else:
+            with (zstd.open if packed else open)(path, "rb") as handle:
+                scan.feed(handle)
     except errors as error:
         scan.failed = True
         scan.doubt(f"a file couldn't be read to the end ({type(error).__name__})")
@@ -651,9 +655,8 @@ def run(argv: list[str] | None) -> int:
             print("\t".join(fields))
 
     failed = sum(scan.failed for scan in scans)
-    print(f"files: {len(scans) - failed} read "
-          f"({sum(scan.from_near_end for scan in scans)} from near the end), "
-          f"{len(left_out)} left out, {failed} not read in full")
+    print(f"files: {len(scans) - failed} read, {len(left_out)} left out, "
+          f"{failed} not read in full")
     print(f"rows: {sum(scan.rows for scan in scans)} read, "
           f"{sum(scan.unparsed for scan in scans)} couldn't be parsed, "
           f"{sum(scan.unknown for scan in scans)} of unknown kind")

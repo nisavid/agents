@@ -208,7 +208,7 @@ class Kinds(Case):
     def test_assistant_and_bookkeeping_rows_are_not_messages(self):
         rows = [call("call-row", "call-1", "Bash"), result("out-1", "call-1", "fine"),
                 row("system", "sys-1"), {"type": "file-history-snapshot"},
-                {"type": "queue-operation", "operation": "enqueue", "content": "x"},
+                {"type": "queue-operation", "operation": "enqueue"},
                 {"type": "queue-operation", "operation": "dequeue"},
                 {"type": "api-request-blob", "message": {"role": "user", "content": "x"}},
                 row("attachment", "att-1", attachment={"type": "hook_success"})]
@@ -246,12 +246,6 @@ class Traps(Case):
 
 
 class Windows(Case):
-    def setUp(self):
-        super().setUp()
-        patcher = mock.patch.object(reader, "TAIL_BYTES", 512)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
     def test_window_and_session_filters(self):
         rows = [user("early", "a", 0), user("middle", "b", 10), user("late", "c", 20)]
         output = self.check(rows, FOUND, ["typed"], "--since", stamp(5), "--until", stamp(15))
@@ -265,13 +259,6 @@ class Windows(Case):
     def test_session_named_by_the_file_but_silent_in_the_window_is_nothing(self):
         self.check([user("typed-1", "a")], NOTHING, [], "--session", SESSION, "--since", stamp(30))
 
-    def test_recent_window_starts_near_the_end(self):
-        rows = [user("old", "a", 0)] + filler(0, 200, 1) + [user("new", "b", 60)]
-        output = self.check(rows, FOUND, ["typed"], "--since", stamp(30))
-        self.assertIn("1 from near the end", output)
-        read = int(output.split("rows: ")[1].split(" read")[0])
-        self.assertLess(read, len(rows))
-
     def test_covered_window_may_say_nothing_found(self):
         rows = ["{not json"] + filler(0, 200, 1) + [call("last", "c", "Bash", 60)]
         output = self.check(rows, NOTHING, [], "--since", stamp(30))
@@ -280,35 +267,17 @@ class Windows(Case):
     def test_window_that_starts_before_the_file_reads_all_of_it(self):
         rows = [user("first", "a", 30)] + filler(0, 100, 40)
         output = self.check(rows, FOUND, ["typed"], "--since", stamp(0))
-        self.assertIn("0 from near the end", output)
         self.assertIn(f"rows: {len(rows)} read", output)
 
     def test_row_slightly_out_of_order_is_still_found(self):
         behind = filler(200, 100, 28) + [call("last", "c", "Bash", 60)]
         rows = filler(0, 200, 0) + [user("ahead", "a", 31)] + behind
-        # The first search span begins just after "ahead", among rows behind it.
-        span = sum(len(json.dumps(r)) + 1 for r in behind)
-        with mock.patch.object(reader, "TAIL_BYTES", span):
-            self.check(rows, FOUND, ["typed"], "--since", stamp(30))
+        self.check(rows, FOUND, ["typed"], "--since", stamp(30))
 
-    def test_one_old_row_among_new_ones_does_not_stop_the_search(self):
-        last = [call("straggler", "s", "Bash", 1)] + filler(203, 3, 47)
-        rows = filler(0, 200, 0) + [user("wanted", "a", 45)] + filler(200, 3, 46) + last
-        # Size the first search span so that it begins exactly at the straggler.
-        span = sum(len(json.dumps(r)) + 1 for r in last)
-        with mock.patch.object(reader, "TAIL_BYTES", span):
-            self.check(rows, FOUND, ["typed"], "--since", stamp(30))
-
-    def test_call_before_the_starting_point_is_still_followed(self):
+    def test_call_before_the_window_is_still_followed(self):
         rows = ([call("call-row", "call-1", "AskUserQuestion", 0)] + filler(0, 200, 1)
                 + [answered(minute=60)])
         self.check(rows, FOUND, ["answer"], "--since", stamp(30))
-
-    def test_rejected_card_whose_call_is_before_the_starting_point(self):
-        rows = ([call("call-row", "call-1", "AskUserQuestion", 0)] + filler(0, 200, 1)
-                + [result("answer-1", "call-1", "declined", 60, "declined", error=True)])
-        output = self.check(rows, CANT_TELL, [], "--since", stamp(30))
-        self.assertIn("no answer record", output)
 
     def test_message_without_a_time_cannot_be_placed(self):
         rows = [user("typed-1", "a", None)]
@@ -371,7 +340,11 @@ class Files(Case):
         code, output = self.run_reader(path)
         self.assertEqual((code, self.kinds(output)), (FOUND, ["typed"]), output)
         path.write_bytes(reader.zstd.compress(plain)[:-6])
-        self.assertEqual(self.run_reader(path)[0], CANT_TELL)
+        good = self.write([user("good-1", "b")], "session-b.jsonl")
+        code, output = self.run_reader(path, good)
+        self.assertEqual(code, CANT_TELL, output)
+        self.assertIn("good-1", [m[4] for m in self.messages(output)])
+        self.assertIn("couldn't be read to the end", output)
 
     def test_compressed_file_on_a_python_without_zstd(self):
         path = self.root / "packed.jsonl.zst"
@@ -465,15 +438,67 @@ class RowsWithoutOrigin(Case):
                 self.check([stored], CANT_TELL, [])
 
     def test_task_given_to_a_subagent(self):
-        task = bare("task-1", "made up", isSidechain=True, agentId="agent-a", brief="other")
-        self.check([task], FOUND, ["agent-task"])
-        self.check([task], FOUND, ["agent-task"], "--from", "peer")
-        self.check([task], NOTHING, [], "--from", "person", "--from", "app")
-        for missing in ("isSidechain", "agentId", "brief"):
+        root = row("attachment", "root-1", attachment={"type": "date"}, parentUuid=None)
+        task = bare("task-1", "made up", isSidechain=True, agentId="agent-a", brief="other",
+                    parentUuid="root-1")
+        self.check([root, task], FOUND, ["agent-task"])
+        self.check([root, task], FOUND, ["agent-task"], "--from", "peer")
+        self.check([root, task], NOTHING, [], "--from", "person", "--from", "app")
+        self.check([{**task, "parentUuid": None}], FOUND, ["agent-task"])
+        for missing in ("isSidechain", "agentId", "brief", "parentUuid"):
             with self.subTest(missing=missing):
                 partial = {k: v for k, v in task.items() if k != missing}
-                self.check([partial], CANT_TELL, [])
-        self.check([{**task, "isCompactSummary": True}], NOTHING, [])
+                self.check([root, partial], CANT_TELL, [])
+        self.check([root, {**task, "isCompactSummary": True}], NOTHING, [])
+
+    def test_only_the_child_of_the_first_root_is_the_task(self):
+        first = row("attachment", "root-1", attachment={"type": "date"}, parentUuid=None)
+        second = row("system", "root-2", parentUuid=None)
+        marks = {"isSidechain": True, "agentId": "agent-a", "brief": "other"}
+        for parent in ("root-2", "elsewhere", {"a": 1}):
+            later = bare("task-1", "made up", parentUuid=parent, **marks)
+            with self.subTest(parent=parent):
+                self.check([first, second, later], CANT_TELL, [])
+
+    def test_message_from_the_starting_agent(self):
+        for stored in (user("c-1", "a", origin="coordinator"),
+                       user("c-1", "a", origin="coordinator", isMeta=True),
+                       queued("c-1", "a", origin="coordinator")):
+            self.check([stored], FOUND, ["coordinator"])
+            self.check([stored], FOUND, ["coordinator"], "--from", "peer")
+            self.check([stored], NOTHING, [], "--from", "person", "--from", "app")
+
+    def test_unclassified_origin_cannot_be_told(self):
+        output = self.check([user("u-1", "a", origin="unclassified")], CANT_TELL, [])
+        self.assertIn("unknown origin", output)
+
+    def test_local_command_in_a_system_row(self):
+        def command(content, **fields):
+            return row("system", "s-1", subtype="local_command", content=content, **fields)
+
+        self.check([command("<local-command-stdout>made up</local-command-stdout>")],
+                   FOUND, ["app-text"])
+        for stored in (command("<command-name>/made-up</command-name>"), command(None),
+                       command("made up", origin={"kind": "brand-new-origin"})):
+            with self.subTest(stored=stored):
+                self.check([stored], CANT_TELL, [])
+        self.check([row("system", "s-1", subtype="informational", content="made up")],
+                   NOTHING, [])
+
+    def test_app_wording_counts_only_as_the_whole_message(self):
+        app = {"type": "text", "text": "[Request interrupted by user]"}
+        more = {"type": "text", "text": "made up"}
+        for other in (more, {"type": "image"}):
+            self.check([user("u-1", [app, other])], FOUND, ["typed"])
+        stdout = {"type": "text", "text": "<local-command-stdout>made up"}
+        self.check([bare("u-1", [stdout])], FOUND, ["app-text"])
+        self.check([bare("u-1", [stdout, more])], CANT_TELL, [])
+
+    def test_attachment_with_a_null_origin_uses_the_rows(self):
+        stored = queued("q-1", "a", origin=None)
+        stored["attachment"]["origin"] = None
+        stored["origin"] = {"kind": "human"}
+        self.check([stored], FOUND, ["queued"])
 
     def test_unknown_origin_is_doubted_even_on_a_meta_row(self):
         for stored in (user("u-1", "a", origin="brand-new-origin", isMeta=True),
@@ -498,85 +523,144 @@ class RowsWithoutOrigin(Case):
                 self.check(rows, code, [])
 
 
+REJECTED = ("The user doesn't want to proceed with this tool use. The tool use was rejected. ")
+REPLIED = REJECTED + "To tell you how to proceed, the user said:\nuse the other one"
+SILENT = REJECTED + "STOP what you are doing and wait for the user to tell you how to proceed."
+
+
 class Declined(Case):
-    def assert_declined(self, stored, *args):
-        output = self.check([stored], CANT_TELL, [], *args)
+    def with_call(self, stored, name="Bash"):
+        return [call("call-row", "call-1", name), stored]
+
+    def assert_doubted(self, stored, name="Bash"):
+        output = self.check(self.with_call(stored, name), CANT_TELL, [])
         self.assertIn("declined", output)
         self.assertIn("out-1", output)
 
+    def test_typed_reply_is_the_persons_message(self):
+        rows = self.with_call(failed(REPLIED, toolDenialKind="user-rejected"))
+        output = self.check(rows, FOUND, ["declined"], "--show-text", "--from", "person")
+        self.assertEqual(self.messages(output)[0][3:], ["17", "out-1", "use the other one"])
+        self.check(rows, NOTHING, [], "--from", "peer", "--from", "app")
+
+    def test_reply_marker_in_any_case_or_only_in_the_record(self):
+        for stored in (failed(REPLIED.replace("the user said:", "The User Said:"),
+                              toolDenialKind="user-rejected"),
+                       failed("made up", outcome=REPLIED, toolDenialKind="user-rejected")):
+            output = self.check(self.with_call(stored), FOUND, ["declined"])
+            self.assertEqual(self.messages(output)[0][3], "17")
+
+    def test_declined_with_nothing_typed_is_still_listed(self):
+        for stored in (failed(SILENT, toolDenialKind="user-rejected"),
+                       failed("made up", outcome=SILENT, toolDenialKind="user-rejected")):
+            output = self.check(self.with_call(stored), FOUND, ["declined"])
+            self.assertEqual(self.messages(output)[0][3], "0")
+
+    def test_declined_in_unknown_wording_is_listed_and_doubted(self):
+        stored = failed("made up", toolDenialKind="user-rejected")
+        output = self.check(self.with_call(stored), CANT_TELL, ["declined"])
+        self.assertEqual(self.messages(output)[0][3], "0")
+        self.assertIn("typed reply may be missed", output)
+
+    def test_apps_own_denials_are_quiet_whatever_else_the_row_says(self):
+        decision = {"decision": "reject", "source": "user_reject"}
+        for kind in ("automode-blocked", "automode-parsing-error", "automode-unavailable",
+                     "permission-rule"):
+            stored = failed(REPLIED, toolDenialKind=kind, permissionDecision=decision)
+            for name in ("Bash", "ExitPlanMode", "AskUserQuestion"):
+                with self.subTest(kind=kind, name=name):
+                    self.check(self.with_call(stored, name), NOTHING, [])
+            with self.subTest(kind=kind, name="missing call"):
+                self.check([stored], NOTHING, [])
+
+    def test_any_other_kind_of_denial_cannot_be_told(self):
+        for kind in ("cancelled", "interrupted", "brand-new-kind", None, 5, {"a": 1}):
+            with self.subTest(kind=kind):
+                rows = self.with_call(failed(SILENT, toolDenialKind=kind))
+                output = self.check(rows, CANT_TELL, [])
+                self.assertIn("cause the reader can't tell", output)
+
     def test_decision_recorded_as_the_persons(self):
-        for source in ("user_reject", "user_abort"):
-            stored = failed("made up", permissionDecision={"decision": "reject", "source": source})
-            self.assert_declined(stored)
-            self.assert_declined(stored, "--from", "peer")
+        for source in ("user_reject", "user_abort", None):
+            decision = {"decision": "reject", "source": source}
+            self.assert_doubted(failed("made up", permissionDecision=decision))
+            self.assert_doubted(result("out-1", "call-1", "made up")
+                                | {"permissionDecision": decision})
 
-    def test_denial_of_a_kind_not_known_to_be_the_apps(self):
-        self.assert_declined(failed("made up", toolDenialKind="brand-new-kind"))
+    def test_any_failure_of_a_call_a_person_answers(self):
+        for name in ("ExitPlanMode", "AskUserQuestion"):
+            self.assert_doubted(failed("made up"), name)
+        self.check([failed("made up")], CANT_TELL, [])  # the call is missing
 
-    def test_rejection_wording_starts_an_error_result(self):
-        for wording in ("The user doesn't want to proceed with this tool use. Made up.",
-                        "The user doesn't want to take this action right now. Made up.",
+    def test_rejection_wording_anywhere_in_an_error_result(self):
+        for wording in ("the user said:", "The User Said:", "tool use was rejected",
+                        "wait for the user to tell you how to proceed",
+                        "plan that was rejected by the user",
+                        "The user doesn't want to proceed with this tool use",
+                        "The user doesn't want to take this action right now",
                         "User rejected tool use"):
             with self.subTest(wording=wording):
-                self.assert_declined(failed(wording))
-                self.assert_declined(failed(wording, outcome="made up"))
-                self.assert_declined(failed("made up", outcome=f"Error: {wording}"))
+                self.assert_doubted(failed(f"Exit code 1: {wording} made up"))
+                self.assert_doubted(failed(f"made up {wording}", outcome="made up"))
+                self.assert_doubted(failed("made up", outcome=f"Error: x {wording}"))
 
-    def test_the_apps_own_denials_and_ordinary_failures(self):
-        wording = "The user doesn't want to proceed with this tool use."
+    def test_ordinary_failures_and_successes(self):
         ordinary = [
             failed("Exit code 1"),
-            failed(f"Exit code 1: {wording}"),
-            failed("made up", permissionDecision={"decision": "reject", "source": "config"},
-                   toolDenialKind="automode-blocked"),
-            failed("made up", permissionDecision={"decision": "reject", "source": "hook"},
-                   toolDenialKind="permission-rule"),
-            failed("made up", toolDenialKind="automode-unavailable"),
+            failed("Permission for this tool use was denied. made up"),
+            failed("made up", permissionDecision={"decision": "reject", "source": "config"}),
+            failed("made up", permissionDecision={"decision": "reject", "source": "hook"}),
             failed("made up", permissionDecision={"decision": "accept", "source": "user_temporary"}),
-            result("out-1", "call-1", wording),
+            result("out-1", "call-1", REPLIED),
         ]
         for stored in ordinary:
             with self.subTest(stored=stored):
-                self.check([call("call-row", "call-1", "Bash"), stored], NOTHING, [])
+                self.check(self.with_call(stored), NOTHING, [])
 
 
 class Queue(Case):
-    def test_queued_text_never_delivered_or_removed(self):
+    def test_queued_text_that_no_later_message_holds(self):
         output = self.check([queue("enqueue", "made up")], CANT_TELL, [])
-        self.assertIn("queued message", output)
+        self.assertIn("queued text", output)
         self.assertNotIn("made up", output)
-
-    def test_delivered_and_removed_text(self):
         for removal in (queue("dequeue"), queue("remove", "made up"), queue("remove")):
-            self.check([queue("enqueue", "made up"), removal], NOTHING, [])
-        self.check([queue("enqueue")], NOTHING, [])
+            self.check([queue("enqueue", "made up"), removal], CANT_TELL, [])
 
-    def test_removal_with_text_says_which_entry_left(self):
-        rows = [queue("enqueue", "made up"), queue("enqueue"), queue("remove", "made up")]
-        self.check(rows, NOTHING, [])
+    def test_later_message_holding_the_text_settles_it(self):
+        for later, kinds in ((user("u-1", "made up"), ["typed"]),
+                             (user("u-1", "first\nmade up\nlast"), ["typed"]),
+                             (queued("u-1", "made up"), ["queued"]),
+                             (user("u-1", [{"type": "text", "text": "made up"}]), ["typed"])):
+            with self.subTest(later=later):
+                self.check([queue("enqueue", " made up "), later], FOUND, kinds)
 
-    def test_which_entry_left_is_unknown_so_it_is_doubted(self):
-        rows = [queue("enqueue", "one"), queue("enqueue", "two"), queue("dequeue")]
-        output = self.check(rows, CANT_TELL, [])
-        self.assertIn("why: 1 x", output)
+    def test_what_does_not_settle_it(self):
+        earlier = user("u-1", "made up")
+        self.check([earlier, queue("enqueue", "made up")], CANT_TELL, ["typed"])
+        for later in (user("u-1", "made", origin="peer"),
+                      user("u-1", "made up", isCompactSummary=True),
+                      call("c", "c", "Bash")):
+            with self.subTest(later=later):
+                output = self.run_reader(self.write([queue("enqueue", "made up"), later]))
+                self.assertEqual(output[0], CANT_TELL, output[1])
 
-    def test_count_never_goes_below_zero(self):
-        self.check([queue("dequeue"), queue("enqueue", "made up")], CANT_TELL, [])
+    def test_message_outside_the_window_still_settles_it(self):
+        rows = [queue("enqueue", "made up", 10), user("u-1", "made up", 30)]
+        self.check(rows, NOTHING, [], "--until", stamp(20))
 
-    def test_unknown_operation(self):
-        output = self.check([queue("popAll")], CANT_TELL, [])
-        self.assertIn("queue operation", output)
+    def test_entry_without_text_is_quiet(self):
+        for content in (None, "", "  ", [{"type": "image"}]):
+            self.check([queue("enqueue", content)], NOTHING, [])
+        self.check([queue("popAll")], NOTHING, [])
 
-    def test_pending_entry_outside_the_window(self):
+    def test_entry_the_reader_cannot_read(self):
+        for content in (5, {"a": 1}, [{"type": "brand-new-block"}]):
+            with self.subTest(content=content):
+                self.check([queue("enqueue", content)], CANT_TELL, [])
+
+    def test_entry_outside_the_window(self):
         rows = [queue("enqueue", "made up", 0), user("typed-1", "a", 30)]
         self.check(rows, FOUND, ["typed"], "--since", stamp(20))
-
-    def test_near_end_read_still_counts_the_whole_queue(self):
-        rows = ([queue("enqueue", "older")] + filler(0, 200, 1)
-                + [queue("enqueue", "newer", 40), queue("dequeue", minute=41)])
-        with mock.patch.object(reader, "TAIL_BYTES", 512):
-            output = self.check(rows, CANT_TELL, [], "--since", stamp(30))
-        self.assertIn("1 from near the end", output)
 
 
 class Content(Case):
@@ -657,13 +741,6 @@ class Edges(Case):
         rows = [user("typed-1", "a", 30), call("late", "l", "Bash", 0), "{not json",
                 call("later", "m", "Bash", 0)]
         self.check(rows, CANT_TELL, ["typed"], "--since", stamp(20))
-
-    def test_run_one_short_of_enough_old_rows(self):
-        last = filler(300, reader.TAIL_RUN - 1, 1) + filler(400, 1, 46)
-        rows = filler(0, 200, 0) + [user("wanted", "a", 45)] + filler(200, 1, 46) + last
-        span = sum(len(json.dumps(r)) + 1 for r in last)
-        with mock.patch.object(reader, "TAIL_BYTES", span):
-            self.check(rows, FOUND, ["typed"], "--since", stamp(30))
 
     def test_record_without_an_id_is_named_by_offset_and_file(self):
         stored = user("x", "a")

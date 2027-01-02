@@ -804,12 +804,22 @@ class Removals(Case):
         self.assertEqual(code(late, "--since", stamp(36)), NOTHING)
         # When it was queued isn't known, so it may have been inside the window.
         self.assertEqual(code(late, "--until", stamp(10)), CANT_TELL)
-        paired = [queue("enqueue", "made up", 5), removal(delivery=None, minute=30)]
-        # It may have been delivered at any time from its entry to its removal.
-        self.assertEqual(code(paired, "--since", stamp(10)), CANT_TELL)
+        paired = [queue("enqueue", "made up", 10), removal(delivery=None, minute=30)]
+        # It may date from a little before its entry up to its removal.
+        self.assertEqual(code(paired, "--since", stamp(15)), CANT_TELL)
         self.assertEqual(code(paired, "--since", stamp(36)), NOTHING)
         self.assertEqual(code(paired, "--until", stamp(5)), CANT_TELL)
-        self.assertEqual(code(paired, "--until", stamp(3)), NOTHING)
+        self.assertEqual(code(paired, "--until", stamp(4)), NOTHING)
+
+    def test_delivery_stamped_just_before_its_entry(self):
+        rows = [queue("enqueue", "made up", timestamp="2027-01-01T10:10:00.004Z"),
+                removal(minute=30)]
+        side = [{**delivered(), "timestamp": "2027-01-01T10:09:59.995Z"}]
+        until = ("--until", "2027-01-01T10:09:59.999Z")
+        code, kinds, output = self.session(rows, None, *until)
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+        code, kinds, output = self.session(rows, side, *until)
+        self.assertEqual((code, kinds), (FOUND, ["queued"]), output)
 
     def test_one_of_two_removals_is_found(self):
         rows = [removal(delivery="d-1"), removal(delivery="d-2")]

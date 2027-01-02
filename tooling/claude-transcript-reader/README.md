@@ -232,8 +232,9 @@ some moment, end the window after the agent could have received it.
 
 A doubt is dropped only when everything it could be about is outside the window:
 
-- A removed message that wasn't found may date from its entry, or from any time
-  before if it has no known entry, up to five minutes after its removal.
+- A removed message that wasn't found may date from five minutes before its
+  entry, or from any time if it has no known entry, up to five minutes after its
+  removal.
 - A row with no readable time, or that can't be parsed, has no earliest time, so
   `--until` never rules it out. Its latest is five minutes after the later of the
   latest time before it and the next row with a time. Queued commands and

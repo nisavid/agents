@@ -446,6 +446,14 @@ def margin_after(when: dt.datetime | None) -> dt.datetime | None:
         return None
 
 
+def margin_before(when: dt.datetime | None) -> dt.datetime | None:
+    """The earliest time of something noted then, or None if that isn't known."""
+    try:
+        return when - MARGIN if when else None
+    except OverflowError:  # the start of the calendar
+        return None
+
+
 def parse_row(line: bytes) -> dict | None:
     try:
         row = json.loads(line)
@@ -603,10 +611,12 @@ class Scan:
 
     def match_removals(self) -> None:
         """Find the message of each removal, here or in the subagent files."""
-        # A removed message is no older than its entry and no newer than its removal.
+        # A removed message dates from about its entry to about its removal. Its
+        # attachment can be stamped a little before the entry.
         pending = [r for r in self.removals
                    if r.delivery not in self.delivered and self.wanted(r.session, None)
-                   and not self.outside(r.entry and r.entry.when, margin_after(r.when))]
+                   and not self.outside(margin_before(r.entry and r.entry.when),
+                                        margin_after(r.when))]
         ids = {r.delivery for r in pending if r.delivery}
         found, problem = {}, None
         if ids:

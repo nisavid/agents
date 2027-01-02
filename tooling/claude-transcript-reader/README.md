@@ -67,7 +67,7 @@ seen.
 | `answer` | `person` | A tool result whose call was `AskUserQuestion`, holding answers, a free reply, or notes. |
 | `declined` | `person` | A tool result on a row with `toolDenialKind` `"user-rejected"`: a person declined the call. |
 | `peer` | `peer` | `origin.kind` `"peer"`: from another session. |
-| `agent-task` | `peer` | In a subagent's transcript, the instructions from the agent that started it: a sidechain row with an `agentId`, a `brief` field, no `origin`, and a `parentUuid` that is null or names the file's first row without a parent. |
+| `agent-task` | `peer` | In a subagent's transcript, the instructions from the agent that started it: a sidechain `user` row with an `agentId`, a `brief` field, no `origin`, and a `parentUuid` that is null or names the file's first row without a parent. |
 | `coordinator` | `peer` | `origin.kind` `"coordinator"`: in a subagent's transcript, a message from the agent that started it. |
 | `app-task` | `app` | `origin.kind` `"task-notification"`. |
 | `app-meta` | `app` | A row marked `isMeta`. |
@@ -117,7 +117,9 @@ what Python does when a script fails to start properly. `--help` exits 0.
 
 Doubts count whatever `--from` asks for, since a row in doubt may be from anyone.
 
-- A row in the window couldn't be parsed, such as a cut-off last line.
+- A row that may be in the window couldn't be parsed (see
+  [Time windows](#time-windows)). For a cut-off last line the `why:` line says so:
+  if the session is live, run the reader again.
 - A row in the window is of a kind the reader doesn't know and may hold a
   message: an unlisted row type or attachment type, an attachment with an
   `origin` or `prompt`, an unknown `origin.kind`, a `user` message or queued
@@ -129,8 +131,9 @@ Doubts count whatever `--from` asks for, since a row in doubt may be from anyone
 - A result looks like an answer but its call isn't in the file, or a question
   card has no answer record, closed by itself after a timeout, or holds no answer
   without marking every question unanswered.
-- A queued message's delivery can't be found, or queued text has no removal and
-  no later message is the same (see below).
+- A queued message's delivery can't be found, queued text has no removal and no
+  later message is the same, or there is a queue operation the reader can't
+  follow (see below).
 - A file or folder couldn't be read in full, a file held no rows, or no
   transcript was read at all.
 - A `--session` was never seen in any row or file name.
@@ -149,16 +152,20 @@ Code 2.1.358, never in a real row.** Check them against one when it turns up.
 
 | `toolDenialKind` | Reading |
 |---|---|
-| `user-rejected` | A person. Listed as `declined`. The typed reply is what follows the first `user said:`, in any letter case. With neither that nor `STOP what you are doing and wait for the user to tell you how to proceed.`, it is also "can't tell". |
+| `user-rejected` | A person. Listed as `declined`. The typed reply is what follows `user said:`, in any letter case, when that is on the first line of the result's text. With neither that nor `STOP what you are doing and wait for the user to tell you how to proceed.` on the first line, it is also "can't tell". |
 | `automode-blocked`, `automode-parsing-error`, `automode-unavailable`, `permission-rule` | Not a person. Nothing is listed or doubted. |
 | anything else, including `cancelled` and `interrupted` | Can't tell. |
 
-When the field is present it alone decides. When it is absent, as in older
-versions, the reader says "can't tell" if:
+When the field is present it alone decides. It belongs to the whole row, so a
+row that has it and holds more than one tool result is "can't tell", and nothing
+is listed from those results. When the field is absent, as in older versions,
+the reader says "can't tell" if:
 
 - the row records a rejection that wasn't decided by configuration or a hook;
 - the result is an error and its call is `ExitPlanMode` or `AskUserQuestion`, or
-  its call isn't in the file; or
+  its call isn't in the file;
+- the result, error or not, starts with one of the app's decline sentences
+  (`DECLINE_STARTS` in the script), in any letter case; or
 - the result is an error that contains `user said:`, `tool use was rejected`,
   `wait for the user to tell you how to proceed`, `plan that was rejected by the
   user`, or one of the app's rejection sentences (`DECLINE_MARKERS` in the
@@ -183,9 +190,10 @@ transcripts, which it opens only if something is still unmatched.
 - Not found, no `deliveryId`, or a subagent folder or file that is missing,
   unreadable, or left out: "can't tell", and the `why:` line says which.
 
-Neither the removal's `reason` nor the wording of the text is trusted. When the
-time a removed message was queued isn't known, an unmatched removal counts
-under every window that starts at or before the removal.
+Neither the removal's `reason` nor the wording of the text is trusted.
+
+Any queue operation other than `enqueue` and `remove` is "can't tell", unless it
+is a `dequeue` or `popAll` with no content.
 
 **An entry with text and no removal** (`enqueue`) counts as delivered only if a
 later message in the same file has that text as the whole of a text block. One
@@ -206,13 +214,33 @@ words.
 ## Time windows
 
 Every file is read from the start, whatever the window. Rows are not strictly in
-time order: a queued message carries the time it was queued, which can be hours
-before the rows around it. So each row is kept or left out by its own time.
+time order, so each message is kept or left out by its own time.
 
-A row without a readable time counts unless its neighbours put it outside the
-window: the row after it, and the latest time before it. **One case is still
-dropped:** a bad row that is the first in the window and is followed directly by
-a late-stamped row looks like it came before the window.
+**That time depends on how the message arrived:**
+
+- Delivered during a turn (`queued`): the time it was **queued**, which can be
+  hours before the agent got it and before the rows around it.
+- Held for the next turn: it arrives as a `user` row, such as `typed`, with the
+  time it was **delivered**. This was seen for app notifications held a few
+  seconds, not yet for a person's message that had to wait.
+
+So when a window ends between queueing and delivery, a message delivered during
+the turn is listed, but one held for the next turn is left out with nothing in
+doubt. Its "nothing found" doesn't mean nobody had typed by then. A window that
+starts between the two works the other way round. To cover what was typed up to
+some moment, end the window after the agent could have received it.
+
+A doubt is dropped only when everything it could be about is outside the window:
+
+- A removed message that wasn't found may date from its entry, or from any time
+  before if it has no known entry, up to five minutes after its removal.
+- A row with no readable time, or that can't be parsed, has no earliest time, so
+  `--until` never rules it out. Its latest is five minutes after the later of the
+  latest time before it and the next row with a time. Queued commands and
+  compaction summaries don't count as that next row, since they carry earlier
+  times. With no such row after it, it has no latest time either.
+- Other doubts use the time of their row; a queued text that was never removed
+  uses the time it was queued.
 
 ## What it doesn't see
 

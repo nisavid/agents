@@ -821,6 +821,22 @@ class Removals(Case):
         code, kinds, output = self.session(rows, side, *until)
         self.assertEqual((code, kinds), (FOUND, ["queued"]), output)
 
+    # Which of two equal entries a removal took isn't recorded.
+    TWICE = [queue("enqueue", "made up", 0), queue("enqueue", "made up", 40),
+             removal(delivery="d-2", minute=41), removal(delivery="d-1", minute=42)]
+
+    def test_same_text_queued_twice_is_searched_from_its_first_entry(self):
+        side = [delivered(), delivered("sub-2", delivery="d-2", minute=40)]
+        code, kinds, output = self.session(self.TWICE, side, "--until", stamp(10))
+        self.assertEqual((code, kinds), (FOUND, ["queued"]), output)
+        self.assertEqual(self.messages(output)[0][4], "sub-1 in agent-1.jsonl")
+
+    def test_same_text_queued_twice_with_one_delivery_missing(self):
+        rows = self.TWICE + [delivered("main-2", delivery="d-2", minute=40)]
+        code, kinds, output = self.session(rows, None, "--until", stamp(10))
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+        self.assertIn("subagent folder is missing", output)
+
     def test_one_of_two_removals_is_found(self):
         rows = [removal(delivery="d-1"), removal(delivery="d-2")]
         code, kinds, output = self.session(rows, [delivered()])

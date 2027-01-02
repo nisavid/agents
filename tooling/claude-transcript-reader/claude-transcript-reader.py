@@ -528,6 +528,7 @@ class Scan:
         self.latest = None  # latest time seen
         self.unplaced = []  # doubts from rows that have no time
         self.entries = []  # queued texts not yet seen to leave the queue
+        self.first = {}  # queued text -> the time it was first queued
         self.removals = []
         self.delivered = set()  # delivery ids of this file's queued messages
         self.searched, self.skipped = [], []  # subagent files opened and left out
@@ -576,10 +577,13 @@ class Scan:
                     self.doubt("queued content the reader can't read", record)
             elif queued_text:
                 self.entries.append(Entry(queued_text, when, session, record))
+                self.first.setdefault(queued_text, when)
         elif operation == "remove":
             entry = next((e for e in self.entries if e.text == queued_text), None)
             if entry:
                 self.entries.remove(entry)
+                # Which of equal entries left isn't recorded, so allow for the first.
+                entry = entry._replace(when=self.first[entry.text])
             delivery = row.get("deliveryId")
             delivery = delivery if isinstance(delivery, str) and delivery else None
             self.removals.append(Removal(delivery, when, session, record, entry))
@@ -611,8 +615,8 @@ class Scan:
 
     def match_removals(self) -> None:
         """Find the message of each removal, here or in the subagent files."""
-        # A removed message dates from about its entry to about its removal. Its
-        # attachment can be stamped a little before the entry.
+        # A removed message dates from about its text's first entry to about its
+        # removal. Its attachment can be stamped a little before its entry.
         pending = [r for r in self.removals
                    if r.delivery not in self.delivered and self.wanted(r.session, None)
                    and not self.outside(margin_before(r.entry and r.entry.when),

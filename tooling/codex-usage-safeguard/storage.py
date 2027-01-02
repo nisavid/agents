@@ -11,6 +11,10 @@ MAX_JSON_DEPTH = 64
 MAX_JSON_INT_DIGITS = 64
 
 
+class JsonDepthError(ValueError):
+    """Raised when JSON nesting exceeds MAX_JSON_DEPTH."""
+
+
 def private_directory(path, *, create=True):
     path = Path(path)
     if create:
@@ -65,7 +69,7 @@ def check_json_depth(text, max_depth=MAX_JSON_DEPTH):
         elif char in '[{':
             depth += 1
             if depth > max_depth:
-                raise ValueError('json_nesting_too_deep')
+                raise JsonDepthError('json_nesting_too_deep')
         elif char in ']}':
             if depth > 0:
                 depth -= 1
@@ -81,7 +85,7 @@ def parse_strict_json(raw):
                           parse_float=parse_finite_float,
                           parse_int=parse_bounded_int)
     except RecursionError:
-        raise ValueError('json_nesting_too_deep') from None
+        raise JsonDepthError('json_nesting_too_deep') from None
 
 
 def read_private_bytes(path, *, max_bytes=MAX_PRIVATE_BYTES):
@@ -128,7 +132,7 @@ def read_private(path, default=None):
     try:
         return json.loads(text)
     except RecursionError:
-        raise ValueError('json_nesting_too_deep') from None
+        raise JsonDepthError('json_nesting_too_deep') from None
 
 
 def save_bytes(path, data):

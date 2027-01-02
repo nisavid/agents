@@ -17,7 +17,7 @@ import time
 import uuid
 
 from native_bridge import NativeBridge, NativeBridgeError, verify_destination
-from storage import private_directory, read_private, save
+from storage import JsonDepthError, private_directory, read_private, save
 
 
 def binding(config):
@@ -55,10 +55,11 @@ def publish_candidate(state_dir, config, environment, *, now=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             candidates = read_private(root / 'candidates.json', {})
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, JsonDepthError):
             candidates = {}
-        # Reconstruct only malformed routing metadata. Ownership/permission
-        # failures from read_private must still fail closed, never be repaired here.
+        # Reconstruct only malformed routing metadata. Ownership, permission,
+        # file-type, and size failures from read_private must still fail closed,
+        # never be repaired here.
         if not isinstance(candidates, dict) or not all(valid_route(r) for r in candidates.values()):
             candidates = {}
         previous = candidates.get(key)

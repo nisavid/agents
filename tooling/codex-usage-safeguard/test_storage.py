@@ -1,5 +1,6 @@
 """Strict private-state reader contract tests; all files live in disposable temp dirs."""
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import signal
@@ -9,15 +10,16 @@ import unittest
 from unittest.mock import patch
 
 import caller_capture
-from storage import (MAX_JSON_DEPTH, MAX_JSON_INT_DIGITS, MAX_PRIVATE_BYTES,
-                     parse_strict_json, read_private, read_private_bytes,
-                     read_private_strict, save, unique_object)
+from storage import (JsonDepthError, MAX_JSON_DEPTH, MAX_JSON_INT_DIGITS,
+                     MAX_PRIVATE_BYTES, parse_strict_json, read_private,
+                     read_private_bytes, read_private_strict, save,
+                     unique_object)
 
 
 @contextmanager
 def hard_timeout(seconds):
     def handle(signum, frame):
-        raise TimeoutError('private_state_read_timed_out')
+        raise AssertionError('private_state_read_timed_out')
 
     previous = signal.signal(signal.SIGALRM, handle)
     signal.alarm(seconds)
@@ -149,12 +151,14 @@ class StrictReaderTests(unittest.TestCase):
                 with self.subTest(kind=kind, depth=depth):
                     self.assertLess(len(payload), MAX_PRIVATE_BYTES)
                     nested_path = self.write_private('nested.json', payload)
-                    with self.assertRaisesRegex(ValueError, 'json_nesting_too_deep'):
+                    with self.assertRaisesRegex(JsonDepthError, 'json_nesting_too_deep'):
                         parse_strict_json(payload)
-                    with self.assertRaisesRegex(ValueError, 'json_nesting_too_deep'):
+                    with self.assertRaisesRegex(JsonDepthError, 'json_nesting_too_deep'):
                         read_private_strict(nested_path)
-                    with self.assertRaisesRegex(ValueError, 'json_nesting_too_deep'):
+                    with self.assertRaisesRegex(JsonDepthError, 'json_nesting_too_deep'):
                         read_private(nested_path)
+        self.assertTrue(issubclass(JsonDepthError, ValueError))
+        self.assertFalse(issubclass(JsonDepthError, json.JSONDecodeError))
 
     def test_fifo_symlink_directory_unsafe_mode_and_wrong_owner_are_rejected(self):
         fifo = self.root / 'fifo.json'

@@ -6,6 +6,7 @@ from pathlib import Path
 import socket
 import tempfile
 import unittest
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 
 from transport import Transport, publish_candidate
@@ -212,20 +213,78 @@ class TransportTests(TransportFixture):
         self.assertEqual(len(self.alerts), 1)
 
     def test_publication_recovers_only_malformed_private_route_metadata(self):
-        from storage import save
-        pipe = self.route('app.sock'); self.publish(pipe)
+        from storage import MAX_JSON_DEPTH, MAX_PRIVATE_BYTES, read_private, save
+        pipe = self.route('app.sock'); other_pipe = self.route('other.sock')
+        self.publish(pipe)
         path = self.root / 'transport' / 'candidates.json'
         ledger = self.root / 'main.json'; ledger.write_text('preserved-episode-and-receipts')
         for malformed in ([], 42, {'bad': {}}, {'bad': {'publishedAt': 'wrong'}}):
             with self.subTest(malformed=malformed):
                 save(path, malformed)
-                self.publish(pipe)
-                self.assertEqual(len(json.loads(path.read_text())), 1)
-        path.write_text('invalid JSON')
-        self.publish(pipe)
-        self.assertEqual(len(json.loads(path.read_text())), 1)
+                published = self.publish(pipe)
+                rebuilt = read_private(path)
+                self.assertIsInstance(rebuilt, dict)
+                self.assertEqual(set(rebuilt), {published['generation']})
+                self.assertEqual(rebuilt[published['generation']]['pipe'], pipe)
+        for text in (
+            'invalid JSON',
+            '[' * (MAX_JSON_DEPTH + 1),
+            '[' * (MAX_JSON_DEPTH + 1) + '0' + ']' * (MAX_JSON_DEPTH + 1),
+        ):
+            with self.subTest(text_len=len(text)):
+                path.write_text(text)
+                path.chmod(0o600)
+                published = self.publish(pipe)
+                rebuilt = read_private(path)
+                self.assertIsInstance(rebuilt, dict)
+                self.assertEqual(set(rebuilt), {published['generation']})
+                self.assertEqual(rebuilt[published['generation']]['pipe'], pipe)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(ledger.read_text(), 'preserved-episode-and-receipts')
         self.assertEqual(self.calls, [])
+
+        # Ownership, permission, symlink, and size failures must still refuse
+        # and never be repaired by publish_candidate, even when file contents
+        # would otherwise trigger depth/JSON recovery.
+        deep_bytes = ('[' * (MAX_JSON_DEPTH + 1)).encode('utf-8')
+        real_fstat = os.fstat
+
+        def foreign_owner_fstat(fd):
+            info = real_fstat(fd)
+            return os.stat_result((info.st_mode, info.st_ino, info.st_dev, info.st_nlink,
+                                   info.st_uid + 1, info.st_gid, info.st_size,
+                                   info.st_atime, info.st_mtime, info.st_ctime))
+
+        path.write_bytes(deep_bytes)
+        path.chmod(0o600)
+        with patch('storage.os.fstat', side_effect=foreign_owner_fstat):
+            with self.assertRaisesRegex(ValueError, 'private_owned_file_required'):
+                self.publish(other_pipe)
+        self.assertEqual(path.read_bytes(), deep_bytes)
+
+        path.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'private_owned_file_required'):
+            self.publish(other_pipe)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(path.read_bytes(), deep_bytes)
+        path.chmod(0o600)
+
+        oversized = b'{"pad":"' + b'x' * MAX_PRIVATE_BYTES + b'"}'
+        path.write_bytes(oversized)
+        path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, 'private_file_too_large'):
+            self.publish(other_pipe)
+        self.assertEqual(path.read_bytes(), oversized)
+
+        target = self.root / 'transport' / 'external.json'
+        target.write_text('{}')
+        target.chmod(0o600)
+        path.unlink()
+        path.symlink_to(target)
+        with self.assertRaises(OSError):
+            self.publish(other_pipe)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(target.read_text(), '{}')
 
     def test_corrupt_candidate_registry_cannot_displace_accepted_route(self):
         pipe = self.route('app.sock'); self.publish(pipe)

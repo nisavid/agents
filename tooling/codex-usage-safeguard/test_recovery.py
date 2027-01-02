@@ -985,7 +985,7 @@ class MaintenanceTests(unittest.TestCase):
                 if account['name'] == 'daybreak': value.update({k: account[k] for k in ('email', 'accountId')})
                 return value
             def handle_timeout(signum, frame):
-                raise TimeoutError('fifo_activation_poll_timed_out')
+                raise AssertionError('fifo_activation_poll_timed_out')
             previous = signal.signal(signal.SIGALRM, handle_timeout)
             signal.alarm(5)
             try:

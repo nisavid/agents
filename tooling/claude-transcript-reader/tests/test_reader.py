@@ -76,6 +76,24 @@ def answered(uuid="answer-1", call_id="call-1", minute=0, outcome=None, **kwargs
                   card() if outcome is None else outcome, **kwargs)
 
 
+def bare(uuid, content, minute=0, **fields):
+    """A user row that records no origin."""
+    return user(uuid, content, minute, origin=None, **fields)
+
+
+def queue(operation, content=None, minute=0):
+    fields = {} if content is None else {"content": content}
+    return {"type": "queue-operation", "operation": operation, "sessionId": SESSION,
+            "timestamp": stamp(minute), **fields}
+
+
+def failed(text, outcome=None, **fields):
+    """An error result, with the text both the model and the row record."""
+    stored = result("out-1", "call-1", text, 0,
+                    f"Error: {text}" if outcome is None else outcome, error=True)
+    return {**stored, **fields}
+
+
 def filler(first: int, count: int, minute: int) -> list[dict]:
     return [call(f"filler-{n}", f"filler-call-{n}", "Bash", minute)
             for n in range(first, first + count)]
@@ -191,8 +209,9 @@ class Kinds(Case):
         rows = [call("call-row", "call-1", "Bash"), result("out-1", "call-1", "fine"),
                 row("system", "sys-1"), {"type": "file-history-snapshot"},
                 {"type": "queue-operation", "operation": "enqueue", "content": "x"},
+                {"type": "queue-operation", "operation": "dequeue"},
                 {"type": "api-request-blob", "message": {"role": "user", "content": "x"}},
-                row("attachment", "att-1", attachment={"type": "todo_reminder"})]
+                row("attachment", "att-1", attachment={"type": "hook_success"})]
         self.check(rows, NOTHING, [])
 
 
@@ -422,6 +441,284 @@ class Files(Case):
                               capture_output=True, env={**os.environ, "PYTHONIOENCODING": "ascii"})
         self.assertEqual(done.returncode, FOUND, done.stderr)
         self.assertIn(b"a\\ud800b", done.stdout)
+
+
+class RowsWithoutOrigin(Case):
+    def test_rows_the_app_marks_with_turn_origin(self):
+        for mark in ("host_synthetic", "auto_continuation"):
+            rows = [bare("app-1", "made up", turnOrigin=mark)]
+            output = self.check(rows, FOUND, ["app-turnOrigin"])
+            self.assertIn("app-turnOrigin 1", output)
+            self.check(rows, NOTHING, [], "--from", "person")
+
+    def test_local_command_output_is_from_the_app(self):
+        rows = [bare("app-1", "<local-command-stdout>made up</local-command-stdout>")]
+        self.check(rows, FOUND, ["app-text"])
+
+    def test_other_rows_without_origin_cannot_be_told(self):
+        for stored in (bare("u-1", "<command-name>/made-up</command-name>"),
+                       bare("u-1", "made up", turnOrigin="sdk"),
+                       bare("u-1", "made up", turnOrigin={"kind": "host_synthetic"}),
+                       bare("u-1", "made up", hostSaysNotTyped=True, textNotTyped=True),
+                       bare("u-1", "made up")):
+            with self.subTest(stored=stored):
+                self.check([stored], CANT_TELL, [])
+
+    def test_task_given_to_a_subagent(self):
+        task = bare("task-1", "made up", isSidechain=True, agentId="agent-a", brief="other")
+        self.check([task], FOUND, ["agent-task"])
+        self.check([task], FOUND, ["agent-task"], "--from", "peer")
+        self.check([task], NOTHING, [], "--from", "person", "--from", "app")
+        for missing in ("isSidechain", "agentId", "brief"):
+            with self.subTest(missing=missing):
+                partial = {k: v for k, v in task.items() if k != missing}
+                self.check([partial], CANT_TELL, [])
+        self.check([{**task, "isCompactSummary": True}], NOTHING, [])
+
+    def test_unknown_origin_is_doubted_even_on_a_meta_row(self):
+        for stored in (user("u-1", "a", origin="brand-new-origin", isMeta=True),
+                       queued("u-1", "a", origin="another-new-origin")):
+            output = self.check([stored], CANT_TELL, [])
+            self.assertIn("unknown origin", output)
+
+    def test_known_row_that_names_a_sender(self):
+        for origin in ("human", "peer", "brand-new-origin"):
+            stored = row("system", "u-1", origin={"kind": origin})
+            output = self.check([stored], CANT_TELL, [])
+            self.assertIn("a system row that names a sender", output)
+            self.assertNotIn("unknown type", output)
+        self.check([row("system", "u-1", origin={"kind": "task-notification"})], NOTHING, [])
+
+    def test_result_row_that_names_a_sender(self):
+        for origin, code in (("human", CANT_TELL), ("brand-new-origin", CANT_TELL),
+                             ("task-notification", NOTHING)):
+            rows = [call("call-row", "call-1", "Bash"),
+                    {**result("out-1", "call-1", "fine"), "origin": {"kind": origin}}]
+            with self.subTest(origin=origin):
+                self.check(rows, code, [])
+
+
+class Declined(Case):
+    def assert_declined(self, stored, *args):
+        output = self.check([stored], CANT_TELL, [], *args)
+        self.assertIn("declined", output)
+        self.assertIn("out-1", output)
+
+    def test_decision_recorded_as_the_persons(self):
+        for source in ("user_reject", "user_abort"):
+            stored = failed("made up", permissionDecision={"decision": "reject", "source": source})
+            self.assert_declined(stored)
+            self.assert_declined(stored, "--from", "peer")
+
+    def test_denial_of_a_kind_not_known_to_be_the_apps(self):
+        self.assert_declined(failed("made up", toolDenialKind="brand-new-kind"))
+
+    def test_rejection_wording_starts_an_error_result(self):
+        for wording in ("The user doesn't want to proceed with this tool use. Made up.",
+                        "The user doesn't want to take this action right now. Made up.",
+                        "User rejected tool use"):
+            with self.subTest(wording=wording):
+                self.assert_declined(failed(wording))
+                self.assert_declined(failed(wording, outcome="made up"))
+                self.assert_declined(failed("made up", outcome=f"Error: {wording}"))
+
+    def test_the_apps_own_denials_and_ordinary_failures(self):
+        wording = "The user doesn't want to proceed with this tool use."
+        ordinary = [
+            failed("Exit code 1"),
+            failed(f"Exit code 1: {wording}"),
+            failed("made up", permissionDecision={"decision": "reject", "source": "config"},
+                   toolDenialKind="automode-blocked"),
+            failed("made up", permissionDecision={"decision": "reject", "source": "hook"},
+                   toolDenialKind="permission-rule"),
+            failed("made up", toolDenialKind="automode-unavailable"),
+            failed("made up", permissionDecision={"decision": "accept", "source": "user_temporary"}),
+            result("out-1", "call-1", wording),
+        ]
+        for stored in ordinary:
+            with self.subTest(stored=stored):
+                self.check([call("call-row", "call-1", "Bash"), stored], NOTHING, [])
+
+
+class Queue(Case):
+    def test_queued_text_never_delivered_or_removed(self):
+        output = self.check([queue("enqueue", "made up")], CANT_TELL, [])
+        self.assertIn("queued message", output)
+        self.assertNotIn("made up", output)
+
+    def test_delivered_and_removed_text(self):
+        for removal in (queue("dequeue"), queue("remove", "made up"), queue("remove")):
+            self.check([queue("enqueue", "made up"), removal], NOTHING, [])
+        self.check([queue("enqueue")], NOTHING, [])
+
+    def test_removal_with_text_says_which_entry_left(self):
+        rows = [queue("enqueue", "made up"), queue("enqueue"), queue("remove", "made up")]
+        self.check(rows, NOTHING, [])
+
+    def test_which_entry_left_is_unknown_so_it_is_doubted(self):
+        rows = [queue("enqueue", "one"), queue("enqueue", "two"), queue("dequeue")]
+        output = self.check(rows, CANT_TELL, [])
+        self.assertIn("why: 1 x", output)
+
+    def test_count_never_goes_below_zero(self):
+        self.check([queue("dequeue"), queue("enqueue", "made up")], CANT_TELL, [])
+
+    def test_unknown_operation(self):
+        output = self.check([queue("popAll")], CANT_TELL, [])
+        self.assertIn("queue operation", output)
+
+    def test_pending_entry_outside_the_window(self):
+        rows = [queue("enqueue", "made up", 0), user("typed-1", "a", 30)]
+        self.check(rows, FOUND, ["typed"], "--since", stamp(20))
+
+    def test_near_end_read_still_counts_the_whole_queue(self):
+        rows = ([queue("enqueue", "older")] + filler(0, 200, 1)
+                + [queue("enqueue", "newer", 40), queue("dequeue", minute=41)])
+        with mock.patch.object(reader, "TAIL_BYTES", 512):
+            output = self.check(rows, CANT_TELL, [], "--since", stamp(30))
+        self.assertIn("1 from near the end", output)
+
+
+class Content(Case):
+    def test_listed_and_unlisted_attachment_types(self):
+        listed = row("attachment", "a-1", attachment={"type": "date"})
+        self.check([listed], NOTHING, [])
+        for unlisted in ({"type": "brand-new-thing", "content": "a"}, {"type": ["date"]}, {}):
+            output = self.check([row("attachment", "a-1", attachment=unlisted)], CANT_TELL, [])
+            self.assertIn("attachment of unknown type", output)
+
+    def test_content_that_cannot_be_read(self):
+        unreadable = (None, 5, [], ["text"], [{"type": "brand-new-block"}],
+                      [{"type": "text", "text": 5}],
+                      [{"type": "text", "text": "a"}, {"type": "brand-new-block"}])
+        for content in unreadable:
+            for stored in (user("u-1", content), user("u-1", content, origin="peer"),
+                           queued("u-1", content)):
+                with self.subTest(stored=stored):
+                    self.check([stored], CANT_TELL, [])
+
+    def test_unreadable_content_the_app_marks_as_its_own(self):
+        block = [{"type": "brand-new-block"}]
+        for stored, kind in ((user("u-1", block, origin="task-notification"), "app-task"),
+                             (bare("u-1", block, isMeta=True), "app-meta"),
+                             (bare("u-1", block, turnOrigin="host_synthetic"), "app-turnOrigin")):
+            self.check([stored], FOUND, [kind])
+
+    def test_image_only_message(self):
+        output = self.check([user("typed-1", [{"type": "image"}])], FOUND, ["typed"])
+        self.assertEqual(self.messages(output)[0][3], "0")
+
+    def card_rows(self, outcome):
+        return [call("call-row", "call-1", "AskUserQuestion"), answered(outcome=outcome)]
+
+    def test_card_holds_no_message_only_when_every_question_is_unanswered(self):
+        two = card({}, annotations={"Which colour?": {"unanswered": "skipped"}})
+        two["questions"] = two["questions"] + [{"question": "Which size?"}]
+        skipped = {"Which colour?": {"unanswered": "skipped"}}
+        for outcome in (two, {"questions": [], "answers": {}, "annotations": skipped},
+                        {"questions": card()["questions"], "annotations": skipped},
+                        card("made up", annotations=skipped), card({})):
+            with self.subTest(outcome=outcome):
+                self.check(self.card_rows(outcome), CANT_TELL, [])
+
+    def test_false_and_zero_are_answers(self):
+        for value in (0, False):
+            self.check(self.card_rows(card({"Which colour?": value})), FOUND, ["answer"])
+
+    def test_times_at_the_edge_of_the_calendar(self):
+        self.assertIsNone(reader.parse_time("0001-01-01T00:00:00+14:00"))
+        self.assertIsNone(reader.parse_time("9999-12-31T23:59:59-14:00"))
+        rows = [user("typed-1", "a")]
+        self.check(rows, FOUND, ["typed"], "--since", "0001-01-01T00:00:00Z",
+                   "--until", "9999-12-31T23:59:59Z")
+
+
+class Edges(Case):
+    def test_both_window_ends_are_included(self):
+        rows = [user("u-1", "a", 9), user("u-2", "b", 10), user("u-3", "c", 20),
+                user("u-4", "d", 21)]
+        output = self.check(rows, FOUND, ["typed"] * 2, "--since", stamp(10), "--until", stamp(20))
+        self.assertEqual([m[4] for m in self.messages(output)], ["u-2", "u-3"])
+
+    def test_bad_row_needs_both_neighbours_to_rule_it_out(self):
+        def between(first, second, *args):
+            rows = [call("a", "a", "Bash", first), "{not json", call("b", "b", "Bash", second)]
+            return self.run_reader(*args, self.write(rows))[0]
+
+        since, until = ("--since", stamp(30)), ("--until", stamp(30))
+        self.assertEqual(between(0, 0, *since), NOTHING)
+        self.assertEqual(between(40, 0, *since), CANT_TELL)
+        self.assertEqual(between(0, 40, *since), CANT_TELL)
+        self.assertEqual(between(50, 50, *until), NOTHING)
+        self.assertEqual(between(20, 50, *until), CANT_TELL)
+        self.assertEqual(between(50, 20, *until), CANT_TELL)
+
+    def test_bad_row_after_a_late_stamped_row_is_still_placed_in_the_window(self):
+        rows = [user("typed-1", "a", 30), call("late", "l", "Bash", 0), "{not json",
+                call("later", "m", "Bash", 0)]
+        self.check(rows, CANT_TELL, ["typed"], "--since", stamp(20))
+
+    def test_run_one_short_of_enough_old_rows(self):
+        last = filler(300, reader.TAIL_RUN - 1, 1) + filler(400, 1, 46)
+        rows = filler(0, 200, 0) + [user("wanted", "a", 45)] + filler(200, 1, 46) + last
+        span = sum(len(json.dumps(r)) + 1 for r in last)
+        with mock.patch.object(reader, "TAIL_BYTES", span):
+            self.check(rows, FOUND, ["typed"], "--since", stamp(30))
+
+    def test_record_without_an_id_is_named_by_offset_and_file(self):
+        stored = user("x", "a")
+        del stored["uuid"]
+        output = self.check([stored], FOUND, ["typed"])
+        self.assertEqual(self.messages(output)[0][4], "byte:0 in session-a.jsonl")
+        del stored["origin"]
+        output = self.check([stored], CANT_TELL, [])
+        self.assertIn("first: byte:0 in session-a.jsonl)", output)
+
+    def test_why_lines_are_escaped(self):
+        output = self.check([bare("id\x1b[2J", "a")], CANT_TELL, [])
+        self.assertNotIn("\x1b", output)
+        self.assertIn("first: id\\x1b[2J", output)
+
+    def test_hostile_session_id_cannot_forge_a_line(self):
+        stored = user("typed-1", "a")
+        stored["sessionId"] = "s\nresult: nothing found"
+        output = self.check([stored], FOUND, ["typed"])
+        self.assertNotIn("\nresult: nothing found", output)
+        self.assertIn("s\\x0aresult", output)
+
+    def test_message_naming_no_session_under_a_session_filter(self):
+        stored = user("typed-1", "a")
+        del stored["sessionId"]
+        output = self.check([stored], CANT_TELL, [], "--session", SESSION)
+        self.assertIn("names no session", output)
+
+    def test_queued_notification_named_by_its_command_mode(self):
+        stored = queued("task-1", "a", origin=None)
+        stored["attachment"]["commandMode"] = "task-notification"
+        self.check([stored], FOUND, ["app-task"])
+
+    def test_same_file_named_twice_is_read_once(self):
+        path = self.write([user("typed-1", "a")])
+        code, output = self.run_reader(path, path, self.root)
+        self.assertEqual((code, self.kinds(output)), (FOUND, ["typed"]), output)
+        self.assertIn("1 read", output)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can list any folder")
+    def test_folder_that_cannot_be_listed(self):
+        self.write([user("typed-1", "a")], "tree/session-a.jsonl")
+        shut = self.root / "tree/shut"
+        shut.mkdir()
+        shut.chmod(0)
+        self.addCleanup(shut.chmod, 0o700)
+        code, output = self.run_reader(self.root / "tree")
+        self.assertEqual(code, CANT_TELL, output)
+        self.assertIn("couldn't be listed", output)
+
+    def test_missing_output_descriptor_is_not_an_answer(self):
+        path = self.write([user("typed-1", "a")])
+        done = subprocess.run([sys.executable, str(MODULE_PATH), str(path)],
+                              preexec_fn=lambda: os.close(1), stderr=subprocess.PIPE)
+        self.assertEqual(done.returncode, CANT_TELL, done.stderr)
 
 
 class WrongUse(Case):

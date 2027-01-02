@@ -34,6 +34,35 @@ have not been established. Capture is fixture-tested; complete live invocation
 metadata, caller reuse, self-delivery, restart survival, and account-switch
 persistence require separate operational qualification.
 
+## Oversized legacy completion archives
+
+The reader for completion pointers and archives is capped at 1 MiB. If a
+completion archive written by an older release exceeds 1 MiB,
+`record_pause_completion.py` refuses with `private_file_too_large` when it
+tries to read the previous archive referenced by
+`pause-completion-<account>.json`. There is no automatic migration; repair the
+pointer manually while keeping the old archive:
+
+1. Inspect `pause-completion-<account>.json` to note the legacy archive's
+   `sha256`, read `episodeId`, `eventId`, and `observedAt` from
+   `pause-completions/<sha256>.json` read-only, and leave that legacy archive
+   untouched in place.
+2. Confirm no other completion writer is running, then move
+   `pause-completion-<account>.json` aside to a private `0600` backup path so
+   the pointer path is absent while its history is preserved.
+3. Verify the replacement observation fits within 1 MiB both as an input file
+   and after canonical `indent=2` JSON serialization, and if it covers the same
+   episode and pause event, collect a fresh observation whose `observedAt`
+   timestamp is strictly newer than the legacy observation (never an equal-time
+   rewrite, because a `<= 1 MiB` record cannot share the oversized archive's
+   digest). While the pointer is absent, the recorder can't compare
+   observations, so it would also accept an older one. Keep other writers
+   stopped until step 4 is done.
+4. Run `record_pause_completion.py` as documented in
+   [OPERATING.md](OPERATING.md#protective-stop-completion) to archive the new
+   evidence and write a fresh pointer. If submission fails before writing a new
+   pointer, restore the backup pointer or fix the input before retrying.
+
 ## Validate
 
 Run from this package:

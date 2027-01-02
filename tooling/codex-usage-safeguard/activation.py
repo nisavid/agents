@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import time
 
-from storage import read_private, save, private_directory
+from storage import read_private_strict, save, private_directory
 
 
 def configuration_binding(config):
@@ -36,20 +36,22 @@ def delivery_status(config, state_dir):
     """Missing, malformed or obsolete activation is maintenance, never auto-arm."""
     try:
         if config.get('_configPath'):
-            current = read_private(config['_configPath'])
+            current = read_private_strict(config['_configPath'])
             if not isinstance(current, dict) or configuration_binding(current) != configuration_binding(config):
                 return {'mode': 'maintenance', 'reason': 'activation_configuration_changed'}
-        value = read_private(Path(state_dir) / 'activation.json', {})
+        value = read_private_strict(Path(state_dir) / 'activation.json', {})
         if not isinstance(value, dict) or value.get('mode') not in ('active', 'maintenance'):
             return {'mode': 'maintenance', 'reason': 'activation_required'}
         if value['mode'] == 'maintenance':
-            return {'mode': 'maintenance', 'reason': 'operator_maintenance', 'reference': value.get('reference')}
+            if not isinstance(value.get('reference'), str) or not value['reference'].strip():
+                return {'mode': 'maintenance', 'reason': 'activation_reference_missing'}
+            return {'mode': 'maintenance', 'reason': 'operator_maintenance', 'reference': value['reference']}
         if value.get('binding') != configuration_binding(config):
             return {'mode': 'maintenance', 'reason': 'activation_configuration_changed'}
         if not isinstance(value.get('reference'), str) or not value['reference'].strip():
             return {'mode': 'maintenance', 'reason': 'activation_reference_missing'}
         return {'mode': 'active', 'reference': value['reference']}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {'mode': 'maintenance', 'reason': 'activation_record_unreadable'}
 
 
@@ -68,7 +70,7 @@ def set_mode(config, state_dir, mode, reference, *, live_preflight=None):
             live_preflight = preflight
         live_preflight(config, Path(state_dir), check_live=True)
         with decision_lock(state_dir):
-            if read_private(path) != decision:
+            if read_private_strict(path) != decision:
                 raise RuntimeError('activation_superseded_by_newer_decision')
             save(path, {'mode': 'active', 'reference': reference, 'at': time.time(),
                         'decisionId': decision['decisionId'], 'binding': configuration_binding(config)})

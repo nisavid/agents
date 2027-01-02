@@ -8,7 +8,9 @@ from pathlib import Path
 import re
 import stat
 
-from storage import private_directory, read_private, save
+from storage import (MAX_PRIVATE_BYTES, parse_strict_json, private_directory,
+                     read_private, read_private_bytes, read_private_strict,
+                     save, save_bytes)
 
 
 def require(condition, reason):
@@ -83,16 +85,23 @@ def validate(record):
     return 'blocked' if statuses == ['blocked'] or set(statuses) == {'blocked'} else 'unknown'
 
 
+def current_pause_event(episode):
+    if not isinstance(episode, dict) or episode.get('active') is not True:
+        return None
+    events = [e for e in episode.get('events', [])
+              if e.get('kind') == 'foreman_pause_required' and not e.get('invalidated')]
+    return events[-1] if events else None
+
+
 def bind(record, config, directory, name):
     require(name in ('main', 'daybreak'), 'invalid_completion_account')
     state = read_private(directory / f'{name}.json', {})
     require(not state.get('delegatedTo'), 'completion_account_delegated')
     episode = state.get('episode') or {}
     require(episode.get('active') is True, 'no_active_pause_episode')
-    events = [e for e in episode.get('events', [])
-              if e.get('kind') == 'foreman_pause_required' and not e.get('invalidated')]
-    require(bool(events), 'no_current_pause_event')
-    require(record['episodeId'] == episode.get('id') and record['eventId'] == events[-1].get('id'), 'completion_episode_or_event_mismatch')
+    current = current_pause_event(episode)
+    require(current is not None, 'no_current_pause_event')
+    require(record['episodeId'] == episode.get('id') and record['eventId'] == current.get('id'), 'completion_episode_or_event_mismatch')
     opened = episode.get('openedAt')
     require(type(opened) in (int, float), 'invalid_episode_open_time')
     try:
@@ -104,7 +113,7 @@ def bind(record, config, directory, name):
     require(record['accountId'] == state.get('accountId') == episode.get('accountId'), 'completion_account_mismatch')
     require(record['foremanThreadId'] == config['foremanThreadId'], 'completion_foreman_mismatch')
     if name == 'main':
-        selected = read_private(directory / 'main-selection.json', {})
+        selected = read_private_strict(directory / 'main-selection.json', {})
         require(bool(record['identityGeneration']) and record['identityGeneration'] == state.get('identityGeneration') == selected.get('generation')
                 and selected.get('accountId') == record['accountId'], 'completion_generation_mismatch')
     else:
@@ -112,8 +121,12 @@ def bind(record, config, directory, name):
         require(record['identityGeneration'] is None and record['accountId'] == pinned['accountId'], 'completion_pinned_identity_mismatch')
 
 
+def serialize(record):
+    return (json.dumps(record, indent=2) + '\n').encode('utf-8')
+
+
 def digest(record):
-    return hashlib.sha256((json.dumps(record, indent=2) + '\n').encode()).hexdigest()
+    return hashlib.sha256(serialize(record)).hexdigest()
 
 
 def record_completion(record, config, directory, name):
@@ -127,12 +140,19 @@ def record_completion(record, config, directory, name):
         fcntl.flock(fd, fcntl.LOCK_EX)
         result = validate(record)
         bind(record, config, directory, name)
+        payload = serialize(record)
+        require(len(payload) <= MAX_PRIVATE_BYTES, 'completion_record_too_large')
+        try:
+            roundtripped = parse_strict_json(payload)
+        except ValueError:
+            raise ValueError('completion_record_unreadable') from None
+        require(roundtripped == record, 'completion_record_unreadable')
         latest = directory / f'pause-completion-{name}.json'
         pointer = read_pointer(latest)
         if pointer is not None:
             validate_pointer(pointer)
         archive = private_directory(directory / 'pause-completions')
-        fingerprint = digest(record)
+        fingerprint = hashlib.sha256(payload).hexdigest()
         path = archive / f'{fingerprint}.json'
         if pointer:
             previous = read_archive(archive, pointer['sha256'])
@@ -143,7 +163,7 @@ def record_completion(record, config, directory, name):
         if path.exists():
             require(read_archive(archive, fingerprint) == record, 'completion_archive_mismatch')
         else:
-            save(path, record)
+            save_bytes(path, payload)
         save(latest, {'schemaVersion': 1, 'sha256': fingerprint})
         return {'status': result, 'sha256': fingerprint, 'evidenceAuthority': 'local_writer_observation'}
     finally:
@@ -151,26 +171,13 @@ def record_completion(record, config, directory, name):
 
 
 def read_archive(directory, fingerprint):
-    fd = os.open(directory / f'{fingerprint}.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
-                'private_owned_file_required')
-        data = stream.read()
-    require(hashlib.sha256(data).hexdigest() == fingerprint, 'completion_digest_mismatch')
-    return json.loads(data)
+    raw = read_private_bytes(directory / f'{fingerprint}.json')
+    require(hashlib.sha256(raw).hexdigest() == fingerprint, 'completion_digest_mismatch')
+    return parse_strict_json(raw)
 
 
 def read_pointer(path):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd) as stream:
-        info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
-                'private_owned_file_required')
-        return json.load(stream)
+    return read_private_strict(path)
 
 
 def validate_pointer(pointer):
@@ -190,7 +197,8 @@ def completion_status(config, directory, name):
         record = read_archive(archive, pointer['sha256'])
         result = validate(record)
         bind(record, config, directory, name)
-        return {'status': result, 'sha256': pointer['sha256'], 'observedAt': record['observedAt'], 'episodeId': record['episodeId'],
+        return {'status': result, 'sha256': pointer['sha256'], 'observedAt': record['observedAt'],
+                'episodeId': record['episodeId'], 'eventId': record['eventId'],
                 'evidenceAuthority': 'local_writer_observation'}
     except Exception as error:
         return {'status': 'unconfirmed', 'reason': str(error) if isinstance(error, ValueError) else 'completion_record_unavailable'}

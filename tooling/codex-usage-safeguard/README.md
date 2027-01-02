@@ -36,11 +36,12 @@ persistence require separate operational qualification.
 
 ## Oversized legacy completion archives
 
-Private-state reads are capped at 1 MiB. If a completion archive written by an
-older release exceeds 1 MiB, `record_pause_completion.py` refuses with
-`private_file_too_large` when it tries to read the previous archive referenced
-by `pause-completion-<account>.json`. There is no automatic migration; repair
-the pointer manually while keeping the old archive:
+The reader for completion pointers and archives is capped at 1 MiB. If a
+completion archive written by an older release exceeds 1 MiB,
+`record_pause_completion.py` refuses with `private_file_too_large` when it
+tries to read the previous archive referenced by
+`pause-completion-<account>.json`. There is no automatic migration; repair the
+pointer manually while keeping the old archive:
 
 1. Inspect `pause-completion-<account>.json` to note the legacy archive's
    `sha256`, read `episodeId`, `eventId`, and `observedAt` from
@@ -54,7 +55,9 @@ the pointer manually while keeping the old archive:
    episode and pause event, collect a fresh observation whose `observedAt`
    timestamp is strictly newer than the legacy observation (never an equal-time
    rewrite, because a `<= 1 MiB` record cannot share the oversized archive's
-   digest).
+   digest). While the pointer is absent, the recorder can't compare
+   observations, so it would also accept an older one. Keep other writers
+   stopped until step 4 is done.
 4. Run `record_pause_completion.py` as documented in
    [OPERATING.md](OPERATING.md#protective-stop-completion) to archive the new
    evidence and write a fresh pointer. If submission fails before writing a new

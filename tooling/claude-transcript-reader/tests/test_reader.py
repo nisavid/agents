@@ -837,6 +837,13 @@ class Removals(Case):
         self.assertEqual((code, kinds), (CANT_TELL, []), output)
         self.assertIn("subagent folder is missing", output)
 
+    def test_text_left_over_after_equal_entries_may_be_the_first(self):
+        rows = [queue("enqueue", "made up", 0), queue("enqueue", "made up", 40),
+                removal(delivery="d-2", minute=41), delivered(delivery="d-2", minute=40)]
+        code, kinds, output = self.session(rows, None, "--until", stamp(10))
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+        self.assertIn("queued text has no removal", output)
+
     def test_one_of_two_removals_is_found(self):
         rows = [removal(delivery="d-1"), removal(delivery="d-2")]
         code, kinds, output = self.session(rows, [delivered()])

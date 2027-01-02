@@ -240,8 +240,9 @@ A doubt is dropped only when everything it could be about is outside the window:
   latest time before it and the next row with a time. Queued commands and
   compaction summaries don't count as that next row, since they carry earlier
   times. With no such row after it, it has no latest time either.
-- Other doubts use the time of their row; a queued text that was never removed
-  uses the time it was queued.
+- A queued text with no removal and no later message the same may date from the
+  first entry with that text up to the time of the entry left over.
+- Other doubts use the time of their row.
 
 ## What it doesn't see
 

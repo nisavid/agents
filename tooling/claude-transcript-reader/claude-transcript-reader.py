@@ -677,7 +677,9 @@ class Scan:
 
     def finish(self) -> None:
         for entry in self.entries:
-            if self.wanted(entry.session, entry.when):
+            # It may be any of the equal texts, from the first one on.
+            if (self.wanted(entry.session, None)
+                    and not self.outside(self.first[entry.text], entry.when)):
                 self.doubt("queued text has no removal and no later message is the same",
                            entry.record)
         self.match_removals()

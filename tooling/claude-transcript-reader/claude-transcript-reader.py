@@ -528,7 +528,7 @@ class Scan:
         self.latest = None  # latest time seen
         self.unplaced = []  # doubts from rows that have no time
         self.entries = []  # queued texts not yet seen to leave the queue
-        self.first = {}  # queued text -> the time it was first queued
+        self.first = {}  # queued text -> earliest time queued, None if any is unknown
         self.removals = []
         self.delivered = set()  # delivery ids of this file's queued messages
         self.searched, self.skipped = [], []  # subagent files opened and left out
@@ -577,9 +577,11 @@ class Scan:
                     self.doubt("queued content the reader can't read", record)
             elif queued_text:
                 self.entries.append(Entry(queued_text, when, session, record))
-                self.first.setdefault(queued_text, when)
+                first = self.first.get(queued_text, when)
+                self.first[queued_text] = min(first, when) if first and when else None
         elif operation == "remove":
-            entry = next((e for e in self.entries if e.text == queued_text), None)
+            entry = next((e for e in self.entries
+                          if e.text == queued_text and e.session == session), None)
             if entry:
                 self.entries.remove(entry)
                 # Which of equal entries left isn't recorded, so allow for the first.
@@ -592,7 +594,7 @@ class Scan:
                 self.doubt(f"a queue operation the reader can't follow ({operation!r:.60})",
                            record)
 
-    def settle(self, row: dict) -> None:
+    def settle(self, row: dict, session: str | None) -> None:
         """Drop the queued entries that a later message shows to have arrived."""
         content = arriving_content(row) if self.entries else None
         if content is None:
@@ -600,7 +602,8 @@ class Scan:
         parts = [part.strip() for part in text_parts(content)]
         same = set()
         for part in parts:  # each block accounts for one entry
-            entry = next((e for e in self.entries if e.text == part), None)
+            entry = next((e for e in self.entries
+                          if e.text == part and e.session == session), None)
             if entry:
                 self.entries.remove(entry)
                 same.add(part)
@@ -608,7 +611,7 @@ class Scan:
             return
         lines = "\n" + "\n".join(parts) + "\n"
         wrapped = {e.text: e for e in reversed(self.entries)
-                   if e.text not in same and f"\n{e.text}\n" in lines
+                   if e.session == session and e.text not in same and f"\n{e.text}\n" in lines
                    and TAGGED.fullmatch(e.text)}
         for entry in wrapped.values():
             self.entries.remove(entry)
@@ -715,7 +718,7 @@ class Scan:
         if row.get("type") == "queue-operation":
             self.follow(row, when, session, record)
         else:
-            self.settle(row)
+            self.settle(row, session)
         if delivery_of(row):
             self.delivered.add(delivery_of(row))
         self.unknown += any(isinstance(i, Doubt) and i.unknown_kind for i in items)

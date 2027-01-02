@@ -844,6 +844,30 @@ class Removals(Case):
         self.assertEqual((code, kinds), (CANT_TELL, []), output)
         self.assertIn("queued text has no removal", output)
 
+    def test_text_queued_again_with_an_earlier_time(self):
+        rows = [queue("enqueue", "made up", 40), queue("enqueue", "made up", 0)]
+        code, kinds, output = self.session(rows, None, "--until", stamp(10))
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+
+    def test_removal_takes_only_an_entry_of_its_own_session(self):
+        other = {"sessionId": "session-b"}
+        rows = [queue("enqueue", "made up", 0), queue("enqueue", "made up", 40, **other),
+                removal(delivery="d-2", minute=41, **other),
+                {**delivered(delivery="d-2", minute=40), **other}]
+        code, kinds, output = self.session(rows, None, "--session", SESSION)
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+        self.assertIn("queued text has no removal", output)
+
+    def test_message_settles_only_an_entry_of_its_own_session(self):
+        other = {"sessionId": "session-b"}
+        wrapped = f"Another session says:\n{ENVELOPE}\nmade-up advice"
+        for entry, later in (("made up", user("u-1", "made up", 41, **other)),
+                             (ENVELOPE, user("u-1", wrapped, 41, origin="peer", **other))):
+            with self.subTest(entry=entry):
+                rows = [queue("enqueue", entry, 0), queue("enqueue", entry, 40, **other), later]
+                code, kinds, output = self.session(rows, None, "--session", SESSION)
+                self.assertEqual((code, kinds), (CANT_TELL, []), output)
+
     def test_one_of_two_removals_is_found(self):
         rows = [removal(delivery="d-1"), removal(delivery="d-2")]
         code, kinds, output = self.session(rows, [delivered()])

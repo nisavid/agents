@@ -196,8 +196,9 @@ Any queue operation other than `enqueue` and `remove` is "can't tell", unless it
 is a `dequeue` or `popAll` with no content.
 
 **An entry with text and no removal** (`enqueue`) counts as delivered only if a
-later message in the same file has that text as the whole of a text block. One
-exception: a row from another session may wrap an entry that is one whole tagged
+later message of the same session in the same file has that text as the whole of
+a text block. One
+exception: a `peer` message may wrap an entry that is one whole tagged
 element, on lines of its own. A compaction summary doesn't count, and neither
 does an attachment that has a `delivery_id`, since it belongs to a removal. One
 message accounts for one entry. Otherwise the answer is "can't tell".
@@ -233,7 +234,7 @@ some moment, end the window after the agent could have received it.
 A doubt is dropped only when everything it could be about is outside the window:
 
 - A removed message that wasn't found may date from five minutes before the
-  first entry with that text, or from any time if it has no known entry, up to
+  earliest entry with that text, or from any time if it has no known entry, up to
   five minutes after its removal.
 - A row with no readable time, or that can't be parsed, has no earliest time, so
   `--until` never rules it out. Its latest is five minutes after the later of the
@@ -241,7 +242,7 @@ A doubt is dropped only when everything it could be about is outside the window:
   compaction summaries don't count as that next row, since they carry earlier
   times. With no such row after it, it has no latest time either.
 - A queued text with no removal and no later message the same may date from the
-  first entry with that text up to the time of the entry left over.
+  earliest entry with that text up to the time of the entry left over.
 - Other doubts use the time of their row.
 
 ## What it doesn't see

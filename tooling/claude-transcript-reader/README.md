@@ -23,12 +23,17 @@ python3 tooling/claude-transcript-reader/claude-transcript-reader.py \
 Each `PATH` is a `.jsonl` or `.jsonl.zst` transcript, or a folder that is
 searched for them. Linked folders aren't followed.
 
+**The reader can open files you didn't name.** To find where a queued message
+went, it may read the session's subagent transcripts, in `SESSION_ID/subagents/`
+beside `SESSION_ID.jsonl`, and list a person's message from them (see
+[Queued messages](#queued-messages)). `--leave-out` applies to them too.
+
 | Option | Effect |
 |---|---|
 | `--since TIME`, `--until TIME` | Keep this time window, both ends included. ISO 8601 with `Z` or an offset. |
 | `--session ID` | Keep this session. Repeatable. |
 | `--from WHO` | `person`, `peer`, `app`, or `summary`. Repeatable. Default: all but `summary`. |
-| `--leave-out FOLDER` | Don't read transcripts under this folder, even through a link. Repeatable. The folder must exist. |
+| `--leave-out FOLDER` | Don't read transcripts under this folder, even through a link or while looking for a queued message. Repeatable. The folder must exist. |
 | `--show-text` | Also print each message's text. |
 
 ## Output
@@ -46,8 +51,9 @@ name without its folder, so files of the same name in different folders stay
 ambiguous. Control and other invisible characters from a file are printed as
 escapes such as `\x1b`, and a backslash is doubled.
 
-After the messages come totals (files read and left out, rows read, rows that
-couldn't be parsed or are of an unknown kind, messages shown) and one of
+After the messages come totals (files read and left out, subagent files searched
+for queued messages if any were, rows read, rows that couldn't be parsed or are
+of an unknown kind, messages shown) and one of
 `result: found`, `result: nothing found`, or `result: can't tell`. Each `why:`
 line under the last gives a reason, how often it came up, and where it was first
 seen.
@@ -57,7 +63,7 @@ seen.
 | `KIND` | `--from` | What the label rests on |
 |---|---|---|
 | `typed` | `person` | A `user` row with `origin.kind` `"human"`. |
-| `queued` | `person` | A `queued_command` attachment with `origin.kind` `"human"`: typed during a turn. |
+| `queued` | `person` | A `queued_command` attachment with `origin.kind` `"human"`: typed during a turn. It may come from a subagent transcript the message was delivered to. |
 | `answer` | `person` | A tool result whose call was `AskUserQuestion`, holding answers, a free reply, or notes. |
 | `declined` | `person` | A tool result on a row with `toolDenialKind` `"user-rejected"`: a person declined the call. |
 | `peer` | `peer` | `origin.kind` `"peer"`: from another session. |
@@ -123,7 +129,8 @@ Doubts count whatever `--from` asks for, since a row in doubt may be from anyone
 - A result looks like an answer but its call isn't in the file, or a question
   card has no answer record, closed by itself after a timeout, or holds no answer
   without marking every question unanswered.
-- Queued text appears in no later message.
+- A queued message's delivery can't be found, or queued text has no removal and
+  no later message is the same (see below).
 - A file or folder couldn't be read in full, a file held no rows, or no
   transcript was read at all.
 - A `--session` was never seen in any row or file name.
@@ -159,18 +166,35 @@ versions, the reader says "can't tell" if:
 
 A decline recorded some other way would be missed.
 
-### Queued text
+### Queued messages
 
-A message typed or sent during a turn is queued first. Queued text inside the
-time window counts as delivered only if a later `user` or `queued_command` row
-in the file contains it, whether or not that row is in the window. A compaction
-summary doesn't count. Otherwise the answer is "can't tell". A queue entry with
-no text is ignored.
+A message typed or sent during a turn is queued first, as a `queue-operation`
+row. The reader follows both the entries and the removals.
 
-So a message removed before delivery is "can't tell" and its words aren't listed.
-So is a task notification that the app handed over without writing it to a later
-row, which is common. The check is by text only: a short queued text that a
-later, unrelated message happens to contain counts as delivered.
+**A removal** (`remove`) is matched to its message by id: the row's `deliveryId`
+is the `delivery_id` of a `queued_command` attachment, whose `origin` says who
+sent it. The reader looks in the same file, then in the session's subagent
+transcripts, which it opens only if something is still unmatched.
+
+- Found: nothing is in doubt on this account. A person's message that reached a
+  subagent is listed from that file, with the file's name in `RECORD`. A message
+  from anyone else that reached a subagent isn't listed unless that file is
+  among those being read.
+- Not found, no `deliveryId`, or a subagent folder or file that is missing,
+  unreadable, or left out: "can't tell", and the `why:` line says which.
+
+Neither the removal's `reason` nor the wording of the text is trusted. When the
+time a removed message was queued isn't known, an unmatched removal counts
+under every window that starts at or before the removal.
+
+**An entry with text and no removal** (`enqueue`) counts as delivered only if a
+later message in the same file has that text as the whole of a text block. One
+exception: a row from another session may wrap an entry that is one whole tagged
+element, on lines of its own. A compaction summary doesn't count, and neither
+does an attachment that has a `delivery_id`, since it belongs to a removal. One
+message accounts for one entry. Otherwise the answer is "can't tell".
+
+**An entry without text that was never delivered can't be seen at all.**
 
 ### Subagent transcripts
 
@@ -193,7 +217,9 @@ a late-stamped row looks like it came before the window.
 ## What it doesn't see
 
 - A decline recorded in a way described nowhere above.
-- The words of a queued message that was removed before delivery (see above).
+- A queued entry without text that was never delivered.
+- The words of a queued entry that the reader can't tie to a message, which it
+  reports as "can't tell".
 - Agents' own messages and tool calls. There is no filter for them yet.
 - Rows that a resumed or forked session copied into another file are listed once
   per file.

@@ -100,6 +100,10 @@ NO_MESSAGE_ATTACHMENTS = frozenset({
     "skill_listing", "task_status", "thinking_drop",
 })
 
+# A queued entry that is one whole tagged element. A row from another session may
+# hold it inside a wrapper.
+TAGGED = re.compile(r"<([a-z][a-z0-9_-]*)[\s>].*</\1>", re.DOTALL)
+
 ANSWER_PHRASE = "Your questions have been answered:"
 MISSING_CALL = "a result looks like an answer but its call isn't in the file"
 
@@ -115,19 +119,40 @@ class Doubt(NamedTuple):
     unknown_kind: bool = True
 
 
+class Entry(NamedTuple):
+    """A text put into the message queue and not yet seen to leave it."""
+    text: str
+    when: dt.datetime | None
+    session: str | None
+    record: str
+
+
+class Removal(NamedTuple):
+    """An entry taken out of the message queue to be delivered."""
+    delivery: str | None  # the id its message arrives under
+    when: dt.datetime | None
+    session: str | None
+    record: str
+    entry: Entry | None  # the one it took out, when that is known
+
+
 def said(kind: str, text: str) -> Said:
     return Said(kind, text, len(text))
 
 
-def text_of(content) -> str:
+def text_parts(content) -> list[str]:
+    """The text of a message, block by block."""
     if isinstance(content, str):
-        return content
+        return [content]
     if not isinstance(content, list):
-        return ""
-    return "\n".join(
-        block["text"] for block in content
-        if isinstance(block, dict) and block.get("type") == "text"
-        and isinstance(block.get("text"), str))
+        return []
+    return [block["text"] for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+            and isinstance(block.get("text"), str)]
+
+
+def text_of(content) -> str:
+    return "\n".join(text_parts(content))
 
 
 def origin_kind(origin) -> str | None:
@@ -360,15 +385,27 @@ def classify(row: dict, calls: dict, root: str | None) -> list[Said | Doubt]:
     return [Doubt(f"a {kind} row that names a sender")]
 
 
-def delivered_text(row: dict) -> str | None:
-    """The text of a row that can deliver a queued message, or None."""
-    # A compaction summary can quote a message that never arrived.
-    if row.get("type") == "user" and not row.get("isCompactSummary"):
-        return text_of(content_of(row))
+def delivery_of(row: dict) -> str | None:
+    """The delivery id of a queued message's attachment row, or None."""
     attachment = row.get("attachment")
     if (row.get("type") == "attachment" and isinstance(attachment, dict)
             and attachment.get("type") == "queued_command"):
-        return text_of(attachment.get("prompt"))
+        delivery = attachment.get("delivery_id")
+        if isinstance(delivery, str) and delivery:
+            return delivery
+    return None
+
+
+def arriving_content(row: dict):
+    """The content of a row that can show a queued text arrived, or None."""
+    # A compaction summary can quote a message that never arrived.
+    if row.get("type") == "user" and not row.get("isCompactSummary"):
+        return content_of(row)
+    attachment = row.get("attachment")
+    # One with a delivery id accounts for a removal, not for a second entry.
+    if (row.get("type") == "attachment" and isinstance(attachment, dict)
+            and attachment.get("type") == "queued_command" and not delivery_of(row)):
+        return attachment.get("prompt")
     return None
 
 
@@ -392,12 +429,64 @@ def parse_row(line: bytes) -> dict | None:
     return row if isinstance(row, dict) else None
 
 
+# What reading a transcript can raise.
+READ_ERRORS = (OSError, EOFError) + ((zstd.ZstdError,) if zstd else ())
+
+
+def open_transcript(path: str):
+    """Open a transcript to read, or return None if this Python can't unpack it."""
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise OSError("not a regular file")  # opening a pipe would hang
+    if not path.endswith(".zst"):
+        return open(path, "rb")
+    return zstd.open(path, "rb") if zstd else None
+
+
+def find_deliveries(folder: str, ids: set, leave_out: list[str]):
+    """Look in a session's subagent transcripts for messages with these ids.
+
+    Returns the rows found, by id; why others may have been missed; and the
+    files opened and left out.
+    """
+    found, opened = {}, []
+    if not os.path.isdir(folder):
+        return found, "the session's subagent folder is missing", opened, []
+    files, left_out, problems = find_files([folder], leave_out)
+    unread = bool(problems)
+    for path in files:
+        if ids <= found.keys():
+            break
+        try:
+            handle = open_transcript(path)
+            if handle is None:
+                unread = True
+                continue
+            with handle:
+                opened.append(path)
+                offset = 0
+                for line in handle:
+                    if b"delivery_id" in line:
+                        row = parse_row(line) or {}
+                        if delivery_of(row) in ids:
+                            found.setdefault(delivery_of(row), []).append((row, path, offset))
+                    offset += len(line)
+        except READ_ERRORS:
+            unread = True
+    problem = ("a subagent file was left out" if left_out
+               else "a subagent file couldn't be read" if unread else None)
+    return found, problem, opened, left_out
+
+
+
+
 class Scan:
     """What one pass over one file's rows found."""
 
-    def __init__(self, query: argparse.Namespace, name: str):
+    def __init__(self, query: argparse.Namespace, path: str, reading: set):
         self.query = query
-        self.name = name
+        self.path = path
+        self.name = os.path.basename(path)
+        self.reading = reading  # real paths of all the files being read
         self.messages = []  # (time, session, Said, record)
         self.doubts = {}  # reason -> [count, where first seen]
         self.calls = {}
@@ -407,10 +496,15 @@ class Scan:
         self.root = None  # uuid of the first row that says it has no parent
         self.previous = self.latest = None  # last and latest time seen
         self.unplaced = []  # doubts from rows that have no time
-        self.unsettled = []  # (queued text, record) no later message has held
+        self.entries = []  # queued texts not yet seen to leave the queue
+        self.removals = []
+        self.delivered = set()  # delivery ids of this file's queued messages
+        self.searched, self.skipped = [], []  # subagent files opened and left out
 
     def doubt(self, reason: str, record: str | None = None) -> None:
-        where = f"{record} in {self.name}" if record else self.name
+        self.doubt_at(reason, f"{record} in {self.name}" if record else self.name)
+
+    def doubt_at(self, reason: str, where: str) -> None:
         self.doubts.setdefault(reason, [0, where])[0] += 1
 
     def place(self, upcoming: dt.datetime | None) -> None:
@@ -434,30 +528,119 @@ class Scan:
         return not (when and ((self.query.since and when < self.query.since)
                               or (self.query.until and when > self.query.until)))
 
-    def enqueue(self, row: dict, when: dt.datetime | None, record: str) -> None:
-        """Hold a queued text until a later message is seen to contain it."""
-        content = row.get("content")
-        if content in (None, "") or not self.wanted(row.get("sessionId"), when):
-            return
-        if not readable(content):
-            self.doubt("queued content the reader can't read", record)
-        elif text := text_of(content).strip():
-            self.unsettled.append((text, record))
+    def follow(self, row: dict, when: dt.datetime | None, session: str | None,
+               record: str) -> None:
+        """Note an entry into the message queue, or a removal from it."""
+        operation, content = row.get("operation"), row.get("content")
+        queued_text = text_of(content).strip()
+        if operation == "enqueue":
+            if content not in (None, "") and not readable(content):
+                if self.wanted(session, when):
+                    self.doubt("queued content the reader can't read", record)
+            elif queued_text:
+                self.entries.append(Entry(queued_text, when, session, record))
+        elif operation == "remove":
+            entry = next((e for e in self.entries if e.text == queued_text), None)
+            if entry:
+                self.entries.remove(entry)
+            delivery = row.get("deliveryId")
+            delivery = delivery if isinstance(delivery, str) and delivery else None
+            self.removals.append(Removal(delivery, when, session, record, entry))
 
     def settle(self, row: dict) -> None:
-        if self.unsettled and (text := delivered_text(row)) is not None:
-            self.unsettled = [entry for entry in self.unsettled if entry[0] not in text]
+        """Drop the queued entries that a later message shows to have arrived."""
+        content = arriving_content(row) if self.entries else None
+        if content is None:
+            return
+        parts = [part.strip() for part in text_parts(content)]
+        same = set()
+        for part in parts:  # each block accounts for one entry
+            entry = next((e for e in self.entries if e.text == part), None)
+            if entry:
+                self.entries.remove(entry)
+                same.add(part)
+        if origin_kind(row.get("origin")) != "peer":
+            return
+        lines = "\n" + "\n".join(parts) + "\n"
+        wrapped = {e.text: e for e in reversed(self.entries)
+                   if e.text not in same and f"\n{e.text}\n" in lines
+                   and TAGGED.fullmatch(e.text)}
+        for entry in wrapped.values():
+            self.entries.remove(entry)
+
+    def match_removals(self) -> None:
+        """Find the message of each removal, here or in the subagent files."""
+        since = self.query.since
+        pending = [r for r in self.removals
+                   if r.delivery not in self.delivered and self.wanted(r.session, None)
+                   and not (since and r.when and r.when < since)]
+        ids = {r.delivery for r in pending if r.delivery}
+        found, problem = {}, None
+        if ids:
+            real = os.path.realpath(self.path)
+            folder = os.path.join(real.removesuffix(".zst").removesuffix(".jsonl"), "subagents")
+            found, problem, self.searched, self.skipped = find_deliveries(
+                folder, ids, self.query.leave_out)
+        for removal in pending:
+            entry = removal.entry
+            if removal.delivery in found or (entry and not self.wanted(entry.session, entry.when)):
+                continue
+            if removal.delivery:
+                problem_text = problem or "no file holds its id"
+                self.doubt(f"a queued message's delivery wasn't found: {problem_text}",
+                           removal.record)
+            else:
+                self.doubt("a queued message was removed with no delivery id", removal.record)
+        for rows in found.values():
+            self.take_delivery(rows)
+
+    def take_delivery(self, rows: list) -> None:
+        """List a person's message that reached a subagent, from its file."""
+        listed = False
+        for row, path, offset in rows:
+            if os.path.realpath(path) in self.reading:
+                continue  # that file's own pass lists and doubts it
+            uuid = row.get("uuid")
+            record = uuid if isinstance(uuid, str) and uuid else f"byte:{offset}"
+            shown = f"{record} in {os.path.basename(path)}"
+            session = row.get("sessionId")
+            session = session if isinstance(session, str) else None
+            when = parse_time(row.get("timestamp"))
+            if not self.wanted(session, when):
+                continue
+            for item in classify_attachment(row, None):
+                if isinstance(item, Said) and (listed or WHO[item.kind] != "person"):
+                    continue
+                listed = listed or isinstance(item, Said)
+                if reason := self.weigh(item, session, when, shown):
+                    self.doubt_at(reason, shown)
+
+    def weigh(self, item: Said | Doubt, session: str | None,
+              when: dt.datetime | None, shown: str) -> str | None:
+        """List a message that passes the filters, or say why there is doubt."""
+        if isinstance(item, Doubt):
+            return item.reason
+        if WHO[item.kind] not in self.query.who:
+            return None
+        if self.query.session and not session:
+            return "a message names no session"
+        if (self.query.since or self.query.until) and not when:
+            return "a message has no readable time"
+        self.messages.append((when, session, item, shown))
+        return None
 
     def finish(self) -> None:
+        for entry in self.entries:
+            if self.wanted(entry.session, entry.when):
+                self.doubt("queued text has no removal and no later message is the same",
+                           entry.record)
+        self.match_removals()
         self.place(None)
-        for _, record in self.unsettled:
-            self.doubt("queued text appears in no later message", record)
 
     def take(self, line: bytes, offset: int) -> None:
         if not line.strip():
             return
         self.rows += 1
-        windowed = self.query.since or self.query.until
         row = parse_row(line)
         if row is None:
             self.unparsed += 1
@@ -477,27 +660,23 @@ class Scan:
         if self.root is None and "parentUuid" in row and row["parentUuid"] is None:
             self.root = uuid
         items = classify(row, self.calls, self.root)
-        self.settle(row)  # rows outside the filters deliver messages too
-        if row.get("type") == "queue-operation" and row.get("operation") == "enqueue":
-            self.enqueue(row, when, record)
+        # Rows outside the filters take part in the queue too.
+        if row.get("type") == "queue-operation":
+            self.follow(row, when, session, record)
+        else:
+            self.settle(row)
+        if delivery_of(row):
+            self.delivered.add(delivery_of(row))
         self.unknown += any(isinstance(i, Doubt) and i.unknown_kind for i in items)
         if not self.wanted(session, when):
             return
         for item in items:
-            reason = item.reason if isinstance(item, Doubt) else None
-            if reason is None and WHO[item.kind] not in self.query.who:
-                continue
-            if reason is None and self.query.session and not session:
-                reason = "a message names no session"
-            if reason is None and windowed and not when:
-                reason = "a message has no readable time"
-            if reason is None:
-                shown = uuid or f"{record} in {self.name}"
-                self.messages.append((when, session, item, shown))
-            elif not when:
-                self.unplaced.append((reason, record))
-            else:
-                self.doubt(reason, record)
+            shown = uuid or f"{record} in {self.name}"
+            if reason := self.weigh(item, session, when, shown):
+                if when:
+                    self.doubt(reason, record)
+                else:
+                    self.unplaced.append((reason, record))
 
     def feed(self, handle) -> None:
         offset = 0
@@ -506,21 +685,17 @@ class Scan:
             offset += len(line)
 
 
-def read_file(path: str, query: argparse.Namespace) -> Scan:
-    name = os.path.basename(path)
-    scan = Scan(query, name)
-    errors = (OSError, EOFError) + ((zstd.ZstdError,) if zstd else ())
+def read_file(path: str, query: argparse.Namespace, reading: set) -> Scan:
+    scan = Scan(query, path, reading)
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):
-            raise OSError("not a regular file")  # opening a pipe would hang
-        packed = path.endswith(".zst")
-        if packed and zstd is None:
+        handle = open_transcript(path)
+        if handle is None:
             scan.failed = True
             scan.doubt("a .zst file can be read only with Python 3.14 or later")
         else:
-            with (zstd.open if packed else open)(path, "rb") as handle:
+            with handle:
                 scan.feed(handle)
-    except errors as error:
+    except READ_ERRORS as error:
         scan.failed = True
         scan.doubt(f"a file couldn't be read to the end ({type(error).__name__})")
     scan.finish()
@@ -627,7 +802,8 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
 def run(argv: list[str] | None) -> int:
     query = parse_arguments(argv)
     files, left_out, problems = find_files(query.paths, query.leave_out)
-    scans = [read_file(path, query) for path in files]
+    reading = {os.path.realpath(path) for path in files}
+    scans = [read_file(path, query, reading) for path in files]
 
     doubts = {}
     for reason, path in problems:
@@ -655,8 +831,13 @@ def run(argv: list[str] | None) -> int:
             print("\t".join(fields))
 
     failed = sum(scan.failed for scan in scans)
-    print(f"files: {len(scans) - failed} read, {len(left_out)} left out, "
+    skipped = {os.path.realpath(p) for p in left_out}.union(
+        *({os.path.realpath(p) for p in scan.skipped} for scan in scans))
+    searched = {os.path.realpath(p) for scan in scans for p in scan.searched}
+    print(f"files: {len(scans) - failed} read, {len(skipped)} left out, "
           f"{failed} not read in full")
+    if searched:
+        print(f"subagent files searched for deliveries: {len(searched)}")
     print(f"rows: {sum(scan.rows for scan in scans)} read, "
           f"{sum(scan.unparsed for scan in scans)} couldn't be parsed, "
           f"{sum(scan.unknown for scan in scans)} of unknown kind")

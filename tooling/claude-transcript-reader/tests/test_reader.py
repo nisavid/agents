@@ -81,10 +81,27 @@ def bare(uuid, content, minute=0, **fields):
     return user(uuid, content, minute, origin=None, **fields)
 
 
-def queue(operation, content=None, minute=0):
-    fields = {} if content is None else {"content": content}
+def queue(operation, content=None, minute=0, **fields):
+    if content is not None:
+        fields["content"] = content
     return {"type": "queue-operation", "operation": operation, "sessionId": SESSION,
             "timestamp": stamp(minute), **fields}
+
+
+def removal(content="made up", delivery="d-1", minute=0, **fields):
+    if delivery is not None:
+        fields["deliveryId"] = delivery
+    return queue("remove", content, minute, **fields)
+
+
+def delivered(uuid="sub-1", prompt="made up", delivery="d-1", minute=0, origin="human"):
+    """The attachment row that a queued message arrives as."""
+    stored = queued(uuid, prompt, minute, origin)
+    stored["attachment"]["delivery_id"] = delivery
+    return stored
+
+
+SUBAGENT = "session-a/subagents/agent-1.jsonl"
 
 
 def failed(text, outcome=None, **fields):
@@ -618,31 +635,185 @@ class Declined(Case):
                 self.check(self.with_call(stored), NOTHING, [])
 
 
+NOTICE = "<task-notification>\nmade up\n</task-notification>"
+ENVELOPE = "<made-up-message from=\"b\">\nplease look\n</made-up-message>"
+
+
+class Removals(Case):
+    def session(self, rows, side=None, *args, name=SUBAGENT):
+        """Run on a main file, with rows in a subagent file beside it."""
+        if side is not None:
+            self.write(side, name)
+        code, output = self.run_reader(*args, self.write(rows))
+        return code, self.kinds(output), output
+
+    def test_delivery_in_the_same_file(self):
+        for rows in ([queue("enqueue", "made up"), removal(), delivered()],
+                     [delivered(), removal()]):
+            code, kinds, output = self.session(rows)
+            self.assertEqual((code, kinds), (FOUND, ["queued"]), output)
+            self.assertNotIn("subagent", output)
+
+    def test_delivery_found_in_a_subagent_file(self):
+        code, kinds, output = self.session(
+            [removal()], [delivered(origin="task-notification")])
+        self.assertEqual((code, kinds), (NOTHING, []), output)
+        self.assertIn("subagent files searched for deliveries: 1", output)
+
+    def test_subagent_files_are_opened_only_when_something_is_unmatched(self):
+        os.makedirs(self.root / "session-a/subagents")
+        os.mkfifo(self.root / SUBAGENT)
+        code, kinds, output = self.session([removal(), delivered()])
+        self.assertEqual((code, kinds), (FOUND, ["queued"]), output)
+
+    def test_persons_message_delivered_to_a_subagent_is_listed_from_there(self):
+        rows = [queue("enqueue"), removal("for the agent")]
+        side = [delivered(prompt="for the agent")]
+        code, kinds, output = self.session(rows, side, "--show-text")
+        self.assertEqual((code, kinds), (FOUND, ["queued"]), output)
+        self.assertEqual(self.messages(output)[0][1:],
+                         [SESSION, "queued", "13", "sub-1 in agent-1.jsonl", "for the agent"])
+        self.assertEqual(self.session(rows, side, "--from", "peer")[:2], (NOTHING, []))
+
+    def test_other_senders_delivered_to_a_subagent(self):
+        for origin, code in (("peer", NOTHING), ("coordinator", NOTHING),
+                             ("unclassified", CANT_TELL), (None, CANT_TELL)):
+            with self.subTest(origin=origin):
+                got = self.session([removal()], [delivered(origin=origin)])
+                self.assertEqual(got[:2], (code, []), got[2])
+
+    def test_listed_delivery_obeys_the_window_by_its_own_time(self):
+        rows = [removal(minute=30)]
+        side = [delivered(minute=5)]
+        self.assertEqual(self.session(rows, side, "--until", stamp(10))[:2], (FOUND, ["queued"]))
+        self.assertEqual(self.session(rows, side, "--since", stamp(10))[:2], (NOTHING, []))
+
+    def test_subagent_file_that_is_also_being_read_is_listed_once(self):
+        self.write([delivered()], "tree/" + SUBAGENT)
+        self.write([removal()], "tree/session-a.jsonl")
+        code, output = self.run_reader(self.root / "tree")
+        self.assertEqual((code, self.kinds(output)), (FOUND, ["queued"]), output)
+
+    def test_delivery_that_is_not_found(self):
+        code, kinds, output = self.session([removal()])
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+        self.assertIn("subagent folder is missing", output)
+        self.assertNotIn("made up", output)
+        code, kinds, output = self.session([removal()], [delivered(delivery="d-2")])
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+        self.assertIn("no file holds its id", output)
+
+    def test_subagent_file_that_cannot_be_read(self):
+        os.makedirs(self.root / "session-a/subagents")
+        os.mkfifo(self.root / SUBAGENT)
+        code, kinds, output = self.session([removal()])
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+        self.assertIn("a subagent file couldn't be read", output)
+
+    def test_linked_folder_among_the_subagent_files(self):
+        self.write([delivered()], "elsewhere/agent-2.jsonl")
+        os.makedirs(self.root / "session-a/subagents")
+        (self.root / "session-a/subagents/linked").symlink_to(self.root / "elsewhere")
+        code, kinds, output = self.session([removal()])
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+        self.assertIn("a subagent file couldn't be read", output)
+
+    def test_subagent_file_that_is_left_out(self):
+        code, kinds, output = self.session(
+            [removal()], [delivered()], "--leave-out", self.root / "session-a")
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+        self.assertIn("a subagent file was left out", output)
+        self.assertIn("1 left out", output)
+
+    @unittest.skipIf(reader.zstd is None, "this Python has no zstd")
+    def test_compressed_subagent_file(self):
+        plain = self.write([delivered()], "plain.jsonl").read_bytes()
+        packed = self.root / (SUBAGENT + ".zst")
+        packed.parent.mkdir(parents=True)
+        packed.write_bytes(reader.zstd.compress(plain))
+        self.assertEqual(self.session([removal()])[:2], (FOUND, ["queued"]))
+        with mock.patch.object(reader, "zstd", None):
+            code, kinds, output = self.session([removal()])
+        self.assertEqual((code, kinds), (CANT_TELL, []), output)
+        self.assertIn("a subagent file couldn't be read", output)
+
+    def test_removal_without_an_id_is_never_settled_by_its_reason_or_text(self):
+        for reason in ("made_up_reason", "another_made_up_reason"):
+            rows = [queue("enqueue", "made up"), removal(delivery=None, reason=reason),
+                    user("u-1", "made up")]
+            code, kinds, output = self.session(rows)
+            self.assertEqual((code, kinds), (CANT_TELL, ["typed"]), output)
+            self.assertIn("no delivery id", output)
+
+    def test_person_who_pastes_a_task_notification(self):
+        rows = [queue("enqueue", NOTICE), removal(NOTICE, delivery=None)]
+        self.assertEqual(self.session(rows)[:2], (CANT_TELL, []))
+        self.assertEqual(self.session([queue("enqueue", NOTICE)])[:2], (CANT_TELL, []))
+        got = self.session([queue("enqueue", NOTICE), removal(NOTICE)],
+                           [delivered(prompt=NOTICE)])
+        self.assertEqual(got[:2], (FOUND, ["queued"]), got[2])
+
+    def test_removal_with_no_entry_is_judged_by_its_id(self):
+        self.assertEqual(self.session([removal(), delivered()])[:2], (FOUND, ["queued"]))
+        self.assertEqual(self.session([removal()])[0], CANT_TELL)
+
+    def test_unmatched_removal_and_the_window(self):
+        late = [removal(delivery=None, minute=30)]
+        self.assertEqual(self.session(late, None, "--since", stamp(40))[0], NOTHING)
+        # When it was queued isn't known, so it may have been inside the window.
+        self.assertEqual(self.session(late, None, "--until", stamp(10))[0], CANT_TELL)
+        paired = [queue("enqueue", "made up", 5), removal(delivery=None, minute=30)]
+        self.assertEqual(self.session(paired, None, "--since", stamp(10))[0], NOTHING)
+        self.assertEqual(self.session(paired, None, "--until", stamp(10))[0], CANT_TELL)
+
+    def test_unmatched_removal_of_another_session(self):
+        rows = [removal(delivery=None), user("u-1", "a")]
+        rows[0]["sessionId"] = "session-b"
+        self.assertEqual(self.session(rows, None, "--session", SESSION)[:2], (FOUND, ["typed"]))
+
+
 class Queue(Case):
-    def test_queued_text_that_no_later_message_holds(self):
+    def test_entry_with_no_removal_and_no_later_message(self):
         output = self.check([queue("enqueue", "made up")], CANT_TELL, [])
         self.assertIn("queued text", output)
         self.assertNotIn("made up", output)
-        for removal in (queue("dequeue"), queue("remove", "made up"), queue("remove")):
-            self.check([queue("enqueue", "made up"), removal], CANT_TELL, [])
+        self.check([queue("enqueue", "made up"), queue("dequeue")], CANT_TELL, [])
 
-    def test_later_message_holding_the_text_settles_it(self):
+    def test_later_message_with_the_same_text_settles_it(self):
+        two = [{"type": "text", "text": "else"}, {"type": "text", "text": "made up"}]
         for later, kinds in ((user("u-1", "made up"), ["typed"]),
-                             (user("u-1", "first\nmade up\nlast"), ["typed"]),
-                             (queued("u-1", "made up"), ["queued"]),
-                             (user("u-1", [{"type": "text", "text": "made up"}]), ["typed"])):
+                             (user("u-1", two), ["typed"]),
+                             (queued("u-1", "made up"), ["queued"])):
             with self.subTest(later=later):
                 self.check([queue("enqueue", " made up "), later], FOUND, kinds)
 
     def test_what_does_not_settle_it(self):
-        earlier = user("u-1", "made up")
-        self.check([earlier, queue("enqueue", "made up")], CANT_TELL, ["typed"])
+        self.check([user("u-1", "made up"), queue("enqueue", "made up")], CANT_TELL, ["typed"])
         for later in (user("u-1", "made", origin="peer"),
+                      user("u-1", "first\nmade up\nlast", origin="peer"),
                       user("u-1", "made up", isCompactSummary=True),
+                      delivered(delivery="d-9"),
                       call("c", "c", "Bash")):
             with self.subTest(later=later):
-                output = self.run_reader(self.write([queue("enqueue", "made up"), later]))
-                self.assertEqual(output[0], CANT_TELL, output[1])
+                code, output = self.run_reader(self.write([queue("enqueue", "made up"), later]))
+                self.assertEqual(code, CANT_TELL, output)
+
+    def test_one_message_settles_one_entry(self):
+        twice = [queue("enqueue", "made up"), queue("enqueue", "made up")]
+        output = self.check(twice + [user("u-1", "made up")], CANT_TELL, ["typed"])
+        self.assertIn("why: 1 x", output)
+        self.check(twice + [user("u-1", "made up"), user("u-2", "made up")], FOUND, ["typed"] * 2)
+
+    def test_peer_row_that_wraps_a_tagged_entry(self):
+        wrapped = f"Another session says:\n{ENVELOPE}\nmade-up advice"
+        entry = queue("enqueue", ENVELOPE)
+        self.check([entry, user("u-1", wrapped, origin="peer", isMeta=True)], FOUND, ["peer"])
+        for later in (user("u-1", wrapped),
+                      user("u-1", f"said: {ENVELOPE}", origin="peer")):
+            with self.subTest(later=later):
+                code, output = self.run_reader(self.write([entry, later]))
+                self.assertEqual(code, CANT_TELL, output)
+        self.check([entry, entry, user("u-1", ENVELOPE, origin="peer")], CANT_TELL, ["peer"])
 
     def test_message_outside_the_window_still_settles_it(self):
         rows = [queue("enqueue", "made up", 10), user("u-1", "made up", 30)]

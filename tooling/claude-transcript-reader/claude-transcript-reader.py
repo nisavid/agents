@@ -25,8 +25,8 @@ except ImportError:
 # 1 is left unused: Python exits 1 when a script fails, which is not an answer.
 FOUND, WRONG_USE, CANT_TELL, NOTHING = 0, 2, 3, 4
 
-# Rows aren't in strict time order, so a row's neighbours rule a timeless row out
-# of a time window only when they are more than this far outside it.
+# Rows aren't in strict time order, so a time that only bounds something else's
+# allows this much beyond it.
 MARGIN = dt.timedelta(minutes=5)
 
 # Texts the app writes itself but may record as typed. Not a complete list.
@@ -58,7 +58,9 @@ PERSON_DENIAL = "user-rejected"
 APP_DENIALS = ("automode-blocked", "automode-parsing-error",
                "automode-unavailable", "permission-rule")
 APP_DECISION_SOURCES = ("config", "hook")
-TYPED_MARKER = re.compile("user said:", re.IGNORECASE)
+# A typed reply follows this on the text's first line. Further down, the words
+# are quoted text, such as part of a rejected plan.
+TYPED_MARKER = re.compile(".*?user said:", re.IGNORECASE)
 NO_REPLY = "STOP what you are doing and wait for the user to tell you how to proceed."
 # On a row that doesn't say who denied the call, an error result holding any of
 # these may be a person's decline.
@@ -69,6 +71,15 @@ DECLINE_MARKERS = (
     "plan that was rejected by the user",
     "The user doesn't want to proceed with this tool use",
     "The user doesn't want to take this action right now",
+    "User rejected tool use",
+)
+# The app's decline wordings as a whole result starts with them. Such a result
+# may be a decline even with no error mark.
+DECLINE_STARTS = (
+    "The user doesn't want to proceed with this tool use",
+    "The user doesn't want to take this action right now",
+    "The agent proposed a plan that was rejected by the user",
+    "Permission for this tool use was denied. The tool use was rejected",
     "User rejected tool use",
 )
 # Calls a person answers, so that any failure of one may be a decline.
@@ -196,8 +207,8 @@ def classify_sender(origin: str | None, row: dict, content, meta,
         item = said("app-turnOrigin", text)
     elif single and text.startswith("<local-command-stdout>"):
         item = said("app-text", text)
-    elif (row.get("isSidechain") is True and isinstance(row.get("agentId"), str)
-          and "brief" in row and "parentUuid" in row
+    elif (row.get("type") == "user" and row.get("isSidechain") is True
+          and isinstance(row.get("agentId"), str) and "brief" in row and "parentUuid" in row
           and row["parentUuid"] in (None, root)):
         item = said("agent-task", text)  # a subagent's opening instructions
     else:
@@ -262,10 +273,10 @@ def denied_call(row: dict, block: dict) -> list[Said | Doubt]:
                       f"({kind!r:.60})", False)]
     texts = result_texts(row, block)
     for text in texts:
-        if match := TYPED_MARKER.search(text):
+        if match := TYPED_MARKER.match(text):  # "." stops at the first line's end
             return [said("declined", text[match.end():].strip())]
     found = [said("declined", "")]
-    if not any(NO_REPLY in text for text in texts):
+    if not any(NO_REPLY in text.partition("\n")[0] for text in texts):
         found.append(Doubt("a declined call has wording the reader doesn't know, "
                            "so a typed reply may be missed", False))
     return found
@@ -277,12 +288,14 @@ def looks_declined(row: dict, block: dict, name) -> bool:
     if (isinstance(decision, dict) and decision.get("decision") == "reject"
             and decision.get("source") not in APP_DECISION_SOURCES):
         return True
+    texts = [text.lower() for text in result_texts(row, block)]
+    if any(text.startswith(start.lower()) for text in texts for start in DECLINE_STARTS):
+        return True
     if not block.get("is_error"):
         return False
     if name is None or name in DECLINE_CALLS:
         return True
-    return any(marker.lower() in text.lower()
-               for text in result_texts(row, block) for marker in DECLINE_MARKERS)
+    return any(marker.lower() in text for text in texts for marker in DECLINE_MARKERS)
 
 
 def classify_result(row: dict, block: dict, calls: dict) -> list[Said | Doubt]:
@@ -330,7 +343,11 @@ def classify_user(row: dict, calls: dict, root: str | None) -> list[Said | Doubt
     results, rest = result_blocks(content)
     if not results:
         return [classify_sender(origin, row, content, row.get("isMeta"), root)]
-    found = [item for b in results for item in classify_result(row, b, calls)]
+    if "toolDenialKind" in row and len(results) > 1:
+        # The row's one mark can't say which of the results it is about.
+        found = [Doubt("a row records a denied call and holds several results", False)]
+    else:
+        found = [item for b in results for item in classify_result(row, b, calls)]
     if rest:
         found.append(classify_sender(origin, row, rest, row.get("isMeta"), root))
     elif not found and origin not in (None, "task-notification"):
@@ -353,8 +370,6 @@ def classify_attachment(row: dict, root: str | None) -> list[Said | Doubt]:
             return []
         return [Doubt(f"an attachment of unknown type {kind!r:.60}")]
     origin = origin_kind(origin)
-    if origin is None and attachment.get("commandMode") == "task-notification":
-        origin = "task-notification"
     meta = row.get("isMeta") or attachment.get("isMeta")
     item = classify_sender(origin, row, attachment.get("prompt"), meta, root)
     if isinstance(item, Said) and item.kind == "typed":
@@ -385,15 +400,19 @@ def classify(row: dict, calls: dict, root: str | None) -> list[Said | Doubt]:
     return [Doubt(f"a {kind} row that names a sender")]
 
 
-def delivery_of(row: dict) -> str | None:
-    """The delivery id of a queued message's attachment row, or None."""
+def queued_command(row: dict) -> dict | None:
+    """The attachment of a queued message's row, or None."""
     attachment = row.get("attachment")
     if (row.get("type") == "attachment" and isinstance(attachment, dict)
             and attachment.get("type") == "queued_command"):
-        delivery = attachment.get("delivery_id")
-        if isinstance(delivery, str) and delivery:
-            return delivery
+        return attachment
     return None
+
+
+def delivery_of(row: dict) -> str | None:
+    """The delivery id of a queued message's attachment row, or None."""
+    delivery = (queued_command(row) or {}).get("delivery_id")
+    return delivery if isinstance(delivery, str) and delivery else None
 
 
 def arriving_content(row: dict):
@@ -401,11 +420,9 @@ def arriving_content(row: dict):
     # A compaction summary can quote a message that never arrived.
     if row.get("type") == "user" and not row.get("isCompactSummary"):
         return content_of(row)
-    attachment = row.get("attachment")
     # One with a delivery id accounts for a removal, not for a second entry.
-    if (row.get("type") == "attachment" and isinstance(attachment, dict)
-            and attachment.get("type") == "queued_command" and not delivery_of(row)):
-        return attachment.get("prompt")
+    if not delivery_of(row):
+        return (queued_command(row) or {}).get("prompt")
     return None
 
 
@@ -418,6 +435,14 @@ def parse_time(value) -> dt.datetime | None:
         when = dt.datetime.fromisoformat(value)
         return when.astimezone(dt.timezone.utc) if when.tzinfo else None
     except (ValueError, OverflowError):  # OverflowError: the ends of the calendar
+        return None
+
+
+def margin_after(when: dt.datetime | None) -> dt.datetime | None:
+    """The latest time of something written by then, or None if that isn't known."""
+    try:
+        return when + MARGIN if when else None
+    except OverflowError:  # the end of the calendar
         return None
 
 
@@ -477,8 +502,6 @@ def find_deliveries(folder: str, ids: set, leave_out: list[str]):
     return found, problem, opened, left_out
 
 
-
-
 class Scan:
     """What one pass over one file's rows found."""
 
@@ -494,7 +517,7 @@ class Scan:
         self.rows = self.unparsed = self.unknown = 0
         self.failed = False
         self.root = None  # uuid of the first row that says it has no parent
-        self.previous = self.latest = None  # last and latest time seen
+        self.latest = None  # latest time seen
         self.unplaced = []  # doubts from rows that have no time
         self.entries = []  # queued texts not yet seen to leave the queue
         self.removals = []
@@ -507,16 +530,23 @@ class Scan:
     def doubt_at(self, reason: str, where: str) -> None:
         self.doubts.setdefault(reason, [0, where])[0] += 1
 
-    def place(self, upcoming: dt.datetime | None) -> None:
-        """Keep the doubts from timeless rows unless both neighbours rule them out."""
+    def outside(self, earliest: dt.datetime | None, latest: dt.datetime | None) -> bool:
+        """Whether all of a possible time range is outside the window.
+
+        An end of the range that isn't known may be inside it.
+        """
         since, until = self.query.since, self.query.until
-        previous, latest = self.previous, self.latest
-        # "latest" because the row just before may carry an old time.
-        before = (since and upcoming and since - upcoming > MARGIN
-                  and (latest is None or since - latest > MARGIN))
-        after = (until and previous and previous - until > MARGIN
-                 and (upcoming is None or upcoming - until > MARGIN))
-        if not (before or after):
+        return bool((since and latest and latest < since)
+                    or (until and earliest and earliest > until))
+
+    def place(self, upcoming: dt.datetime | None) -> None:
+        """Keep the doubts from timeless rows unless they were all before the window.
+
+        Such a row was written no later than the next row that is stamped as it
+        is written, give or take MARGIN. How early it was written isn't known.
+        """
+        latest = upcoming and max(upcoming, self.latest or upcoming)
+        if not self.outside(None, margin_after(latest)):
             for reason, record in self.unplaced:
                 self.doubt(reason, record)
         self.unplaced = []
@@ -525,8 +555,7 @@ class Scan:
         """Whether a row passes the session and time filters."""
         if self.query.session and session and session not in self.query.session:
             return False
-        return not (when and ((self.query.since and when < self.query.since)
-                              or (self.query.until and when > self.query.until)))
+        return not self.outside(when, when)
 
     def follow(self, row: dict, when: dt.datetime | None, session: str | None,
                record: str) -> None:
@@ -546,6 +575,10 @@ class Scan:
             delivery = row.get("deliveryId")
             delivery = delivery if isinstance(delivery, str) and delivery else None
             self.removals.append(Removal(delivery, when, session, record, entry))
+        elif not (operation in ("dequeue", "popAll") and content in (None, "")):
+            if self.wanted(session, when):
+                self.doubt(f"a queue operation the reader can't follow ({operation!r:.60})",
+                           record)
 
     def settle(self, row: dict) -> None:
         """Drop the queued entries that a later message shows to have arrived."""
@@ -570,10 +603,10 @@ class Scan:
 
     def match_removals(self) -> None:
         """Find the message of each removal, here or in the subagent files."""
-        since = self.query.since
+        # A removed message is no older than its entry and no newer than its removal.
         pending = [r for r in self.removals
                    if r.delivery not in self.delivered and self.wanted(r.session, None)
-                   and not (since and r.when and r.when < since)]
+                   and not self.outside(r.entry and r.entry.when, margin_after(r.when))]
         ids = {r.delivery for r in pending if r.delivery}
         found, problem = {}, None
         if ids:
@@ -582,8 +615,7 @@ class Scan:
             found, problem, self.searched, self.skipped = find_deliveries(
                 folder, ids, self.query.leave_out)
         for removal in pending:
-            entry = removal.entry
-            if removal.delivery in found or (entry and not self.wanted(entry.session, entry.when)):
+            if removal.delivery in found:
                 continue
             if removal.delivery:
                 problem_text = problem or "no file holds its id"
@@ -644,12 +676,15 @@ class Scan:
         row = parse_row(line)
         if row is None:
             self.unparsed += 1
-            self.unplaced.append(("a row couldn't be parsed", f"byte:{offset}"))
+            reason = ("a row couldn't be parsed" if line.endswith(b"\n") else
+                      "the last line is cut off; if the session is live, run the reader again")
+            self.unplaced.append((reason, f"byte:{offset}"))
             return
         when = parse_time(row.get("timestamp"))
         if when:
-            self.place(when)
-            self.previous = when
+            # These two kinds of row carry an earlier time than they are written at.
+            if not (queued_command(row) or row.get("isCompactSummary")):
+                self.place(when)
             self.latest = max(self.latest or when, when)
         session = row.get("sessionId")
         session = session if isinstance(session, str) else None

@@ -468,6 +468,13 @@ class RowsWithoutOrigin(Case):
                 self.check([root, partial], CANT_TELL, [])
         self.check([root, {**task, "isCompactSummary": True}], NOTHING, [])
 
+    def test_only_a_user_row_is_the_task(self):
+        marks = {"isSidechain": True, "agentId": "agent-a", "brief": "other", "parentUuid": None}
+        attached = queued("task-1", "made up", origin=None)
+        command = row("system", "task-1", subtype="local_command", content="made up")
+        for stored in (attached, command):
+            self.check([{**stored, **marks}], CANT_TELL, [])
+
     def test_only_the_child_of_the_first_root_is_the_task(self):
         first = row("attachment", "root-1", attachment={"type": "date"}, parentUuid=None)
         second = row("system", "root-2", parentUuid=None)
@@ -621,6 +628,37 @@ class Declined(Case):
                 self.assert_doubted(failed(f"made up {wording}", outcome="made up"))
                 self.assert_doubted(failed("made up", outcome=f"Error: x {wording}"))
 
+    def test_reply_marker_counts_only_on_the_first_line(self):
+        plan = ("The agent proposed a plan that was rejected by the user.\n\n"
+                "Rejected plan:\nthe user said: made up")
+        for text in (plan, REJECTED + "\nthe user said: made up",
+                     REJECTED + "\nSTOP what you are doing and wait for the user "
+                     "to tell you how to proceed."):
+            with self.subTest(text=text):
+                rows = self.with_call(failed(text, toolDenialKind="user-rejected"))
+                output = self.check(rows, CANT_TELL, ["declined"])
+                self.assertEqual(self.messages(output)[0][3], "0")
+                self.assertIn("typed reply may be missed", output)
+
+    def test_result_that_starts_with_a_decline_wording(self):
+        for wording in ("The user doesn't want to proceed with this tool use",
+                        "The user doesn't want to take this action right now",
+                        "The agent proposed a plan that was rejected by the user",
+                        "Permission for this tool use was denied. The tool use was rejected",
+                        "User rejected tool use"):
+            with self.subTest(wording=wording):
+                self.assert_doubted(result("out-1", "call-1", f"{wording}. made up"))
+                self.assert_doubted(result("out-1", "call-1", "made up", 0, wording))
+                quoted = result("out-1", "call-1", f"made up {wording}")
+                self.check(self.with_call(quoted), NOTHING, [])
+
+    def test_one_denial_mark_over_several_results_is_doubted_once(self):
+        stored = failed(REPLIED, toolDenialKind="user-rejected")
+        content = stored["message"]["content"]
+        content.append({**content[0], "tool_use_id": "call-2"})
+        output = self.check(self.with_call(stored), CANT_TELL, [])
+        self.assertIn("why: 1 x a row records a denied call and holds several results", output)
+
     def test_ordinary_failures_and_successes(self):
         ordinary = [
             failed("Exit code 1"),
@@ -628,7 +666,7 @@ class Declined(Case):
             failed("made up", permissionDecision={"decision": "reject", "source": "config"}),
             failed("made up", permissionDecision={"decision": "reject", "source": "hook"}),
             failed("made up", permissionDecision={"decision": "accept", "source": "user_temporary"}),
-            result("out-1", "call-1", REPLIED),
+            result("out-1", "call-1", f"made up {REPLIED}"),
         ]
         for stored in ordinary:
             with self.subTest(stored=stored):
@@ -758,13 +796,51 @@ class Removals(Case):
         self.assertEqual(self.session([removal()])[0], CANT_TELL)
 
     def test_unmatched_removal_and_the_window(self):
+        def code(rows, *args):
+            return self.session(rows, None, *args)[0]
+
         late = [removal(delivery=None, minute=30)]
-        self.assertEqual(self.session(late, None, "--since", stamp(40))[0], NOTHING)
+        self.assertEqual(code(late, "--since", stamp(35)), CANT_TELL)
+        self.assertEqual(code(late, "--since", stamp(36)), NOTHING)
         # When it was queued isn't known, so it may have been inside the window.
-        self.assertEqual(self.session(late, None, "--until", stamp(10))[0], CANT_TELL)
+        self.assertEqual(code(late, "--until", stamp(10)), CANT_TELL)
         paired = [queue("enqueue", "made up", 5), removal(delivery=None, minute=30)]
-        self.assertEqual(self.session(paired, None, "--since", stamp(10))[0], NOTHING)
-        self.assertEqual(self.session(paired, None, "--until", stamp(10))[0], CANT_TELL)
+        # It may have been delivered at any time from its entry to its removal.
+        self.assertEqual(code(paired, "--since", stamp(10)), CANT_TELL)
+        self.assertEqual(code(paired, "--since", stamp(36)), NOTHING)
+        self.assertEqual(code(paired, "--until", stamp(5)), CANT_TELL)
+        self.assertEqual(code(paired, "--until", stamp(3)), NOTHING)
+
+    def test_one_of_two_removals_is_found(self):
+        rows = [removal(delivery="d-1"), removal(delivery="d-2")]
+        code, kinds, output = self.session(rows, [delivered()])
+        self.assertEqual((code, kinds), (CANT_TELL, ["queued"]), output)
+        self.assertIn("why: 1 x a queued message's delivery wasn't found", output)
+        # The search goes on past the first file until every id is found.
+        self.write([delivered("sub-2", delivery="d-2")], "session-a/subagents/agent-2.jsonl")
+        code, kinds, output = self.session(rows)
+        self.assertEqual((code, kinds), (FOUND, ["queued"] * 2), output)
+
+    def test_same_delivery_twice_is_listed_once(self):
+        side = [delivered(), delivered("sub-2")]
+        code, kinds, output = self.session([removal(), removal()], side)
+        self.assertEqual((code, kinds), (FOUND, ["queued"]), output)
+
+    def test_record_without_an_id_in_a_subagent_file_is_named_by_offset(self):
+        other, message = call("c", "c", "Bash"), delivered()
+        del message["uuid"]
+        code, _, output = self.session([removal()], [other, message])
+        offset = len(json.dumps(other)) + 1
+        self.assertEqual(code, FOUND, output)
+        self.assertEqual(self.messages(output)[0][4], f"byte:{offset} in agent-1.jsonl")
+
+    def test_session_file_reached_through_a_link(self):
+        self.write([delivered()], "tree/" + SUBAGENT)
+        real = self.write([removal()], "tree/session-a.jsonl")
+        link = self.root / "link.jsonl"
+        link.symlink_to(real)
+        code, output = self.run_reader(link)
+        self.assertEqual((code, self.kinds(output)), (FOUND, ["queued"]), output)
 
     def test_unmatched_removal_of_another_session(self):
         rows = [removal(delivery=None), user("u-1", "a")]
@@ -823,6 +899,16 @@ class Queue(Case):
         for content in (None, "", "  ", [{"type": "image"}]):
             self.check([queue("enqueue", content)], NOTHING, [])
         self.check([queue("popAll")], NOTHING, [])
+
+    def test_queue_operation_the_reader_cannot_follow(self):
+        for stored in (queue("brand-new-operation"), queue("brand-new-operation", "made up"),
+                       queue("dequeue", "made up"), queue("popAll", ["made up"]),
+                       queue(None)):
+            with self.subTest(stored=stored):
+                output = self.check([stored], CANT_TELL, [])
+                self.assertIn("queue operation", output)
+                self.assertNotIn("made up", output)
+        self.check([queue("dequeue", ""), queue("popAll", "")], NOTHING, [])
 
     def test_entry_the_reader_cannot_read(self):
         for content in (5, {"a": 1}, [{"type": "brand-new-block"}]):
@@ -895,18 +981,42 @@ class Edges(Case):
         output = self.check(rows, FOUND, ["typed"] * 2, "--since", stamp(10), "--until", stamp(20))
         self.assertEqual([m[4] for m in self.messages(output)], ["u-2", "u-3"])
 
-    def test_bad_row_needs_both_neighbours_to_rule_it_out(self):
+    def between(self, first, bad_then, *args):
+        rows = [call("a", "a", "Bash", first), "{not json"] + bad_then
+        return self.run_reader(*args, self.write(rows))[0]
+
+    def test_bad_row_is_ruled_out_only_when_all_its_possible_times_are_before(self):
         def between(first, second, *args):
-            rows = [call("a", "a", "Bash", first), "{not json", call("b", "b", "Bash", second)]
-            return self.run_reader(*args, self.write(rows))[0]
+            return self.between(first, [call("b", "b", "Bash", second)], *args)
 
         since, until = ("--since", stamp(30)), ("--until", stamp(30))
         self.assertEqual(between(0, 0, *since), NOTHING)
         self.assertEqual(between(40, 0, *since), CANT_TELL)
         self.assertEqual(between(0, 40, *since), CANT_TELL)
-        self.assertEqual(between(50, 50, *until), NOTHING)
-        self.assertEqual(between(20, 50, *until), CANT_TELL)
-        self.assertEqual(between(50, 20, *until), CANT_TELL)
+        # How early a bad row was written isn't known.
+        self.assertEqual(between(50, 50, *until), CANT_TELL)
+
+    def test_margin_allows_for_rows_out_of_order(self):
+        after = [call("b", "b", "Bash", 0)]
+        for since, code in ((4, CANT_TELL), (5, CANT_TELL), (6, NOTHING)):
+            self.assertEqual(self.between(0, after, "--since", stamp(since)), code, since)
+
+    def test_rows_stamped_early_do_not_bound_a_bad_row(self):
+        late = call("c", "c", "Bash", 40)
+        for early in (queued("q-1", "a", 0),
+                      user("s-1", "made up", 0, isCompactSummary=True)):
+            with self.subTest(early=early["uuid"]):
+                self.assertEqual(self.between(0, [early, late], "--since", stamp(30),
+                                              "--from", "app"), CANT_TELL)
+                # With nothing else after it, there is no upper bound.
+                self.assertEqual(self.between(0, [early], "--since", stamp(30),
+                                              "--from", "app"), CANT_TELL)
+
+    def test_cut_last_line_says_to_run_again(self):
+        path = self.write([user("typed-1", "a")], tail='{"type":"user","uuid":"cut')
+        self.assertIn("run the reader again", self.run_reader(path)[1])
+        whole = self.write(["{not json"])
+        self.assertNotIn("run the reader again", self.run_reader(whole)[1])
 
     def test_bad_row_after_a_late_stamped_row_is_still_placed_in_the_window(self):
         rows = [user("typed-1", "a", 30), call("late", "l", "Bash", 0), "{not json",
@@ -940,10 +1050,11 @@ class Edges(Case):
         output = self.check([stored], CANT_TELL, [], "--session", SESSION)
         self.assertIn("names no session", output)
 
-    def test_queued_notification_named_by_its_command_mode(self):
+    def test_command_mode_does_not_name_the_sender(self):
         stored = queued("task-1", "a", origin=None)
         stored["attachment"]["commandMode"] = "task-notification"
-        self.check([stored], FOUND, ["app-task"])
+        output = self.check([stored], CANT_TELL, [])
+        self.assertIn("no recorded origin", output)
 
     def test_same_file_named_twice_is_read_once(self):
         path = self.write([user("typed-1", "a")])

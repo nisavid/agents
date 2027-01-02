@@ -3,7 +3,7 @@
 `hash_check.py` checks whether files still have the SHA-256 hashes you give for
 them, and says "can't tell" when it can't.
 
-It needs Python 3.11 or later on Linux or macOS, and nothing else. It only
+It needs Python 3.11 or later (Linux; not tried on macOS) and nothing else. It only
 reads: it writes no file, opens no network connection, and runs nothing that it
 reads.
 
